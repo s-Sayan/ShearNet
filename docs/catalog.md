@@ -73,9 +73,10 @@ particular one.
 * Two PSF sizes, both arcsec^2: `STAMP.psf_T_hsm` is GalSim HSM's `2 sigma^2`
   with `sigma = det(M)^(1/4)`;
   `STAMP.psf_T_admom` is the adaptive-moment trace `Irr + Icc`. `NGMIX.Tpsf_<t>`
-  is the T of ngmix's configured model fit to the PSF of that variant -- for metacal
-  products the dilated reconvolution PSF -- which is the `Tpsf_noshear`
-  SuperBIT's `T/Tpsf` cut divides by.
+  is the same trace of the PSF stamp of that variant -- for metacal products the
+  dilated reconvolution PSF -- as superbit-lensing's `ngmix_fit.py` records it for
+  its `T/Tpsf` cut. Not the PSF model's own T: an em5 mixture's is its unweighted
+  second moment, ~8x the PSF's size on the SuperBIT PSFs.
 
 ## Derived measurements
 
@@ -224,7 +225,7 @@ Every `*_original` column repeats for each metacal product with the suffix `_nos
 | `g_original` | f8 2 |  | fitted ellipticity, epsilon convention, on the original stamp |
 | `g_cov_original` | f8 2x2 |  | covariance of g from the fit, on the original stamp |
 | `T_original` | f8 | arcsec2 | fitted pre-PSF size Irr + Icc of the Gaussian model, on the original stamp |
-| `Tpsf_original` | f8 | arcsec2 | T of ngmix's fit to the PSF this variant was fitted with (the dilated reconvolution PSF for metacal products), on the original stamp |
+| `Tpsf_original` | f8 | arcsec2 | adaptive-moment trace Irr + Icc of the PSF stamp this variant was fitted with (the dilated reconvolution PSF for metacal products), on the original stamp |
 | `flux_original` | f8 | count | fitted flux, on the original stamp |
 | `s2n_original` | f8 |  | ngmix s2n of the fit, on the original stamp |
 | `flags_original` | i4 |  | ngmix flags; 0 is a good fit, 2**30 means no result, on the original stamp |

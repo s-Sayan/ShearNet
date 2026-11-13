@@ -171,6 +171,25 @@ def test_each_distinct_psf_is_fitted_once_per_galaxy():
     assert measured[1]["metacal_psf_cpu_seconds"] == 0
 
 
+def test_tpsf_is_the_adaptive_moment_trace_of_each_variants_psf_stamp():
+    """Not the PSF model's own T, which for an EM mixture its wings inflate."""
+    import ngmix
+    from shearnet.evaluation.measurements import measure_psf
+
+    observations = _observations(Config.from_dict(TINY), [(.01, 0.)])
+    record = perform(_task(observations, "ngmix"))["records"][0]
+    values = record["values"]
+    assert values["Tpsf_original"] == record["moments"]["psf_T_admom"]
+    # the reconvolution PSF is the original deconvolved, dilated by 1 + 2 step
+    assert 1.0 < values["Tpsf_noshear"] / values["Tpsf_original"] < 1.1
+    assert values["Tpsf_1p"] == values["Tpsf_noshear"]
+    noshear_psf = ngmix.metacal.get_all_metacal(
+        observations[0][2], step=.01, psf="dilate", types=["noshear"],
+        rng=np.random.RandomState(0))["noshear"].psf.image
+    expected = measure_psf(np.asarray([noshear_psf]), .141, seed=0)["psf_T_admom"][0]
+    np.testing.assert_allclose(values["Tpsf_noshear"], expected, rtol=1e-4)  # admom tolerance
+
+
 def test_a_shared_psf_fit_does_not_depend_on_which_observation_came_first():
     observations = _observations(Config.from_dict(TINY), [(.01, 0.), (-.01, 0.)])
     alone = perform(_task(observations[1:], "ngmix"))["records"][1]["values"]

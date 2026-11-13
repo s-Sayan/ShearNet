@@ -90,6 +90,8 @@ def _measure(variant, target, obs, uid, psfs):
     from ..methods.ngmix import build_runners, set_tguess
 
     psf_result, psf_seconds, ran_now, error = psfs.fit(target.psf)
+    # once per distinct PSF stamp, like the fit; outside the timed fit
+    Tpsf = psfs.measure(target.psf)["psf_T_admom"]
     start = time.process_time()
     row = empty_fit()
     if error is None and psf_result["flags"] == 0:
@@ -98,7 +100,7 @@ def _measure(variant, target, obs, uid, psfs):
                                       psf_model=psfs.psf_model, gal_model=psfs.gal_model)
             # every product is guessed from the original stamp's size, as SuperBIT does
             set_tguess(runner, obs)
-            row = fit_galaxy(runner, target, psf_result)
+            row = fit_galaxy(runner, target, psf_result, Tpsf)
         except Exception as exc:
             row, error = empty_fit(), _failure(exc)
     row["cpu_seconds"] = time.process_time() - start

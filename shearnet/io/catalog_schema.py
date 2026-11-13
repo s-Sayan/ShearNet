@@ -104,8 +104,8 @@ _NGMIX_FIELDS = [
     ("g", "f8", (2,), "", "fitted ellipticity, epsilon convention"),
     ("g_cov", "f8", (2, 2), "", "covariance of g from the fit"),
     ("T", "f8", (), "arcsec2", "fitted pre-PSF size Irr + Icc of the Gaussian model"),
-    ("Tpsf", "f8", (), "arcsec2", "T of ngmix's fit to the PSF this variant was fitted "
-     "with (the dilated reconvolution PSF for metacal products)"),
+    ("Tpsf", "f8", (), "arcsec2", "adaptive-moment trace Irr + Icc of the PSF stamp this "
+     "variant was fitted with (the dilated reconvolution PSF for metacal products)"),
     ("flux", "f8", (), "count", "fitted flux"),
     ("s2n", "f8", (), "", "ngmix s2n of the fit"),
     ("flags", "i4", (), "", "ngmix flags; 0 is a good fit, 2**30 means no result"),

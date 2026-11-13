@@ -103,19 +103,21 @@ def empty_fit():
     return row
 
 
-def fit_galaxy(runner, obs, psf_result):
+def fit_galaxy(runner, obs, psf_result, Tpsf):
     """Fit ``obs`` with its PSF already fitted (``psf_result``, flags 0).
 
     The PSF result is attached to ``obs.psf`` the way ngmix's ``PSFRunner``
     would have, so the galaxy fit is the one a refit of that PSF would give.
+    ``Tpsf`` is the adaptive-moment trace of ``obs.psf``'s stamp, the ``Tpsf``
+    superbit-lensing's ``ngmix_fit.py`` records. Not the PSF model's own T: an
+    em5 mixture's ``get_T`` is its unweighted second moment, which its broad,
+    faint components put at ~8x the PSF's size on the SuperBIT PSFs.
     Errors propagate: the caller decides what a failed measurement records.
     """
     obs.psf.meta["result"] = psf_result
-    gmix = psf_result.get_gmix()
-    obs.psf.gmix = gmix
+    obs.psf.gmix = psf_result.get_gmix()
     row = empty_fit()
-    # a single-model PSF fit reports T; an EM mixture only carries the mixture
-    row["Tpsf"] = psf_result["T"] if "T" in psf_result else gmix.get_T()
+    row["Tpsf"] = Tpsf
     res = runner.go(obs=obs)
     row["flags"] = int(res.get("flags", FLAG_MISSING))
     if row["flags"] == 0:
