@@ -129,8 +129,8 @@ paper campaign. Obsolete configuration layouts are rejected.
 | `nobj` | int | `1000` | Objects per scene and ring station. |
 | `estimators` | list[str] | `['shearnet', 'ngmix']` | What is measured on every stamp. |
 | `batch_size` | int | `4096` | Stamps per ShearNet forward pass. |
-| `shards` | int | `20` | The catalog rows are split into this many contiguous shards, each prepared by one CPU task (render, metacal, ngmix) and measured by one GPU task (ShearNet), in the pipeline a Slurm array element each. Never more than nobj. |
-| `keep_images` | bool | `False` | Keep each shard's stamps (original and metacal galaxy and PSF images, ~22 GB per 200k observations) after ShearNet has measured them. Without them, measuring a shard with ShearNet again means preparing it again. |
+| `shards` | int | `20` | The catalog rows are split into this many contiguous shards, each rendered by one GPU task, prepared by one CPU task (metacal, ngmix) and measured by one GPU task (ShearNet), in the pipeline a Slurm array element each. Never more than nobj. |
+| `keep_images` | bool | `False` | Keep each shard's stamps: the rendered ones after the shard is prepared, and the metacal ones (original and metacal galaxy and PSF images, ~22 GB per 200k observations) after ShearNet has measured them. Without them, preparing a shard again means rendering it again, and measuring it with ShearNet again means preparing it again. |
 | `scenes` | scenes | `zero, +/-0.01 on g1, +/-0.01 on g2` | Applied reduced shears to render, each {name, g1, g2}. Every scene is rendered from the same galaxies, offsets, PSFs and noise, so any two are pair-matched. |
 | `rotations_deg` | list[float] | `[0.0]` | Ring stations: every scene is re-rendered with the intrinsic galaxy shape rotated by each of these angles. The PSF is not rotated. {0, 90} cancels the intrinsic shape; {0, 45, 90, 135} also the O(eps^2 g) term. [deg] |
 | `metacal.psf` | str: dilate | `dilate` | Metacal reconvolution PSF. Only dilate has the *_psf products. |

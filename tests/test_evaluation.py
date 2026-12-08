@@ -9,7 +9,8 @@ from shearnet.artifacts.recovery import Interrupted
 from shearnet.training.service import train
 from shearnet.evaluation import service
 from shearnet.evaluation.service import evaluate
-from shearnet.evaluation.shards import images_path, predictions_path, tables_path
+from shearnet.evaluation.shards import (images_path, predictions_path, rendered_path,
+                                        tables_path)
 from shearnet.evaluation.rendering import EvaluationRenderer
 from shearnet.io.catalog_schema import METACAL_TYPES
 from shearnet.evaluation.workers import perform
@@ -78,7 +79,8 @@ def test_shards_workers_and_chunks_do_not_change_measurements(experiment):
 
 def test_shearnet_measures_the_very_images_ngmix_fitted(experiment, tmp_path):
     """Each stored stamp's fingerprint is the one the prepare stage took of the
-    image ngmix fitted: the original galaxy and PSF and every metacal product."""
+    image ngmix fitted: the original galaxy and PSF, which are the rendered
+    stamps, and every metacal product."""
     _, config, run, _ = experiment
     kept = config.with_overrides({"evaluation": {"keep_images": True}})
     catalog = evaluate(kept, tmp_path, run=run)
@@ -91,6 +93,11 @@ def test_shearnet_measures_the_very_images_ngmix_fitted(experiment, tmp_path):
                 which = images["psf_index"][...]
             with h5py.File(tables_path(tmp_path, index), "r") as tables:
                 ids = tables["TRUTH"]["record_id"][...]
+            with h5py.File(rendered_path(tmp_path, index), "r") as rendered:
+                np.testing.assert_array_equal(rendered["galaxy"][...], galaxy[:, 0])
+                np.testing.assert_array_equal(rendered["psf"][...][rendered["psf_index"][...]],
+                                              psf[which[:, 0]])
+                np.testing.assert_array_equal(rendered["TRUTH"]["record_id"][...], ids)
             for i, record in enumerate(ids):
                 np.testing.assert_allclose(fingerprint(galaxy[i, 0]),
                                            stamp["input_fingerprint"][record, 0], rtol=1e-6)
@@ -110,10 +117,14 @@ def test_stamps_are_deleted_once_measured_unless_kept(experiment, tmp_path):
     _, config, run, _ = experiment
     evaluate(config, tmp_path, run=run)
     assert all(tables_path(tmp_path, i).exists() and predictions_path(tmp_path, i).exists()
-               and not images_path(tmp_path, i).exists() for i in range(2))
+               and not images_path(tmp_path, i).exists()
+               and not rendered_path(tmp_path, i).exists() for i in range(2))
     predictions_path(tmp_path, 0).unlink()
     with pytest.raises(FileNotFoundError, match="prepare the shard again"):
         service.predict(config, tmp_path, 0, run)
+    tables_path(tmp_path, 0).unlink()
+    with pytest.raises(FileNotFoundError, match="not rendered"):
+        service.prepare(config, tmp_path, 0)
 
 
 def test_resume_repeats_only_unfinished_shards(experiment):
@@ -163,6 +174,10 @@ def test_the_catalog_says_what_the_work_cost(experiment):
         for estimator in ("shearnet", "ngmix"):  # the hardware is named for both
             assert timing[f"{estimator}.cpu_model"] and int(timing[f"{estimator}.cpus"]) >= 1
         assert timing["shearnet.device_kind"]
+        assert timing["render.device"] == "cpu" and timing["render.device_kind"]
+        assert float(timing["render.render_seconds"]) > 0
+        assert len(json.loads(timing["render.task_seconds"])) == 2
+        assert c[0].header["BACKEND"] == "jax-galsim/cpu"
         # two galaxies, six distinct PSF stamps each
         assert int(timing["ngmix.ngmix_psf_fits"]) == 12
         assert int(timing["ngmix.failures_raised"]) == 0

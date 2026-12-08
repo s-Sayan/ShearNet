@@ -64,8 +64,8 @@ _SBIT_ABERRATIONS[37] =  0.00000004
 def main():
     args = get_args()
     shear_true_vals = [-0.01, 0.01]  # UT1: the g1_minus / g1_plus scenes
-    step = 0.02 
-    
+    step = 0.02
+
     psf = galsim.Gaussian(fwhm=0.5)  # UT1: simulation.psf.mode ideal
     from astropy.io import fits  # UT1: intrinsic shapes from the evaluation catalog
     cat = fits.getdata(args.catalog)
@@ -273,8 +273,8 @@ def get_admoms(obs, rng):
     am = ngmix.admom.AdmomFitter(rng=rng)
     res = am.go(obs, guess=gm["T"])
     e1, e2, T = res["e1"], res["e2"], res["T"]
-    e1, e2 = ngmix.shape.e1e2_to_g1g2(e1, e2)  
-    return {"e1": e1, "e2": e2, "T": T, "flags": res["flags"]}  
+    e1, e2 = ngmix.shape.e1e2_to_g1g2(e1, e2)
+    return {"e1": e1, "e2": e2, "T": T, "flags": res["flags"]}
 
 def bit_psf(psf_g1, psf_g2):
     """

@@ -319,13 +319,16 @@ FIELDS: Dict[str, Field] = {
         "int", 4096, "Stamps per ShearNet forward pass.", check=_positive),
     "evaluation.shards": Field(
         "int", 20, "The catalog rows are split into this many contiguous shards, each "
-        "prepared by one CPU task (render, metacal, ngmix) and measured by one GPU task "
-        "(ShearNet), in the pipeline a Slurm array element each. Never more than nobj.",
+        "rendered by one GPU task, prepared by one CPU task (metacal, ngmix) and measured "
+        "by one GPU task (ShearNet), in the pipeline a Slurm array element each. Never "
+        "more than nobj.",
         check=_positive),
     "evaluation.keep_images": Field(
-        "bool", False, "Keep each shard's stamps (original and metacal galaxy and PSF "
-        "images, ~22 GB per 200k observations) after ShearNet has measured them. Without "
-        "them, measuring a shard with ShearNet again means preparing it again."),
+        "bool", False, "Keep each shard's stamps: the rendered ones after the shard is "
+        "prepared, and the metacal ones (original and metacal galaxy and PSF images, ~22 "
+        "GB per 200k observations) after ShearNet has measured them. Without them, "
+        "preparing a shard again means rendering it again, and measuring it with ShearNet "
+        "again means preparing it again."),
     "evaluation.scenes": Field(
         "scenes", [dict(s) for s in DEFAULT_SCENES], "Applied reduced shears to "
         "render, each {name, g1, g2}. Every scene is rendered from the same "

@@ -57,6 +57,7 @@ Known differences from GalSim, all deliberate
 
 from __future__ import annotations
 
+import functools
 import os
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
@@ -329,7 +330,19 @@ def make_render_fn(
             both are zero. Off by default so a run with ``apply_psf_shear:
             false`` builds exactly the profile the GalSim path builds; turn it
             on to expose the ``R^PSF`` derivative handle.
+
+    The function is built once per setting and precision and reused: a new
+    ``jit`` wrapper would trace and compile again on every call, which on a GPU
+    takes far longer than the render.
     """
+    import jax
+
+    return _render_fn(cfg, trace_psf_shear, psf_rotation_degrees,
+                      bool(jax.config.jax_enable_x64))
+
+
+@functools.lru_cache(maxsize=None)
+def _render_fn(cfg, trace_psf_shear, psf_rotation_degrees, x64):
     import jax
 
     render_one = make_render_one(cfg, trace_psf_shear, psf_rotation_degrees=psf_rotation_degrees)

@@ -7,8 +7,9 @@
 #SBATCH --mem=2G
 #SBATCH --time=4-00:00:00
 #SBATCH --output=slurm-%x-%j.out
-# Submit one config's job graph: training on a GPU, the prepare array (render,
-# metacal, ngmix) on CPUs, the ShearNet array on GPUs, then the merge. Run it from
+# Submit one config's job graph: training on a GPU, the render array on GPUs, the
+# prepare array (metacal, ngmix) on CPUs, the ShearNet array on GPUs, then the
+# merge. Run it from
 # the repository root, either
 #
 #   bash scripts/shearnet.sbatch CONFIG --time 4-00:00:00   # login node, no queue wait

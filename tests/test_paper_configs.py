@@ -1,4 +1,4 @@
-"""The paper's four unit-test configs: what they hold each other to."""
+"""The paper's four unit-test configs, and their variants: what they hold each other to."""
 
 from pathlib import Path
 
@@ -10,6 +10,11 @@ from shearnet.config.schema import flatten
 REPO = Path(__file__).resolve().parents[1]
 PAPER = REPO / "configs" / "paper"
 RUNGS = ("first", "second", "third", "fourth")
+#: ``{variant: (rung, the settings it changes)}``: a rung run again with one
+#: thing changed, in its own run directory.
+VARIANTS = {**{f"{rung}_worstpsf": (rung, {"simulation.psf.psfex_file"})
+               for rung in ("second", "third", "fourth")},
+            "fourth_gaussgal": ("fourth", {"simulation.gal_model"})}
 
 
 def _load(rung):
@@ -20,9 +25,20 @@ def _flat(rung):
     return flatten(_load(rung).to_dict())
 
 
-def test_the_paper_has_exactly_the_four_unit_tests():
+def test_the_paper_has_exactly_the_four_unit_tests_and_their_variants():
     yamls = sorted(p.relative_to(PAPER).as_posix() for p in PAPER.rglob("*.yaml"))
-    assert yamls == [f"unit_tests/{r}.yaml" for r in sorted(RUNGS)]
+    assert yamls == sorted(f"unit_tests/{r}.yaml" for r in RUNGS + tuple(VARIANTS))
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_a_variant_changes_only_what_it_says(variant):
+    rung, changed = VARIANTS[variant]
+    flat, reference = _flat(variant), _flat(rung)
+    assert {k for k in reference if flat[k] != reference[k]
+            and not k.startswith("run_options.")} == changed
+    assert _load(variant).get("run_options.run_name") == f"d4_unit_{variant}"
+    assert _load(variant).get("run_options.outdir") == str(REPO / "runs" / "unit_tests"
+                                                         / variant)
 
 
 @pytest.mark.parametrize("rung", RUNGS)

@@ -1,14 +1,17 @@
 """The evaluation, as stages that run as separate jobs or one after another.
 
-``prepare``   (CPUs, one task per shard) renders the shard's galaxies in every
-              scene and ring station, makes their metacal products, fits them
-              with ngmix, and writes the shard's TRUTH, STAMP and NGMIX rows and
-              the stamps ShearNet will be shown, as HDF5;
+``render``    (GPU, one task per shard) renders the shard's galaxies in every
+              scene and ring station and writes their noisy galaxy and PSF
+              stamps and TRUTH rows, as HDF5;
+``prepare``   (CPUs, one task per shard) makes the metacal products of those
+              stamps, fits them with ngmix, and writes the shard's TRUTH, STAMP
+              and NGMIX rows and the stamps ShearNet will be shown; the rendered
+              stamps are deleted then, unless ``evaluation.keep_images``;
 ``predict``   (GPU, one task per shard) runs ShearNet on those stamps and
               nothing else, so the GPU never waits for CPU work;
 ``assemble``  joins every shard into the catalog.
 
-:func:`evaluate` runs all three in one process. A shard is a contiguous range of
+:func:`evaluate` runs all four in one process. A shard is a contiguous range of
 catalog rows in every scene and station, so a galaxy's observations, which
 share its PSF fits, stay together, and both estimators measure the very same
 stamps. Every shard file is written next to its name and renamed into place
@@ -34,7 +37,7 @@ from ..logging_utils import get_logger
 from ..parallel import resolve_nproc
 from .identity import digest, file_digest, implementation, observation_recipe
 from .rendering import EvaluationRenderer, quarter_turns
-from .shards import (images_path, predictions_path, shard_count, shard_rows,
+from .shards import (images_path, predictions_path, rendered_path, shard_count, shard_rows,
                      tables_path)
 from .measurements import stamp_observables
 from .workers import Workers
@@ -74,12 +77,18 @@ def _variants(config):
                             else ())
 
 
-def prepare_identity(config, renderer):
-    """What a prepared shard depends on: the observations, the code, the ngmix
-    settings and the split into shards."""
-    estimators = sorted(config.get("evaluation.estimators"))
+def render_identity(config, renderer):
+    """What a rendered shard depends on: the observations, the code and the
+    split into shards."""
     return {"observation": renderer.recipe, "implementation": implementation(),
-            "estimators": estimators, "shards": shard_count(config),
+            "shards": shard_count(config)}
+
+
+def prepare_identity(config, renderer):
+    """What a prepared shard depends on: the rendered stamps and the ngmix
+    settings."""
+    estimators = sorted(config.get("evaluation.estimators"))
+    return {"render": render_identity(config, renderer), "estimators": estimators,
             "ngmix": config.get("evaluation.ngmix") if "ngmix" in estimators else None,
             "shearnet_metacal": config.get("evaluation.metacal.shearnet")}
 
@@ -125,14 +134,95 @@ def _read_tables(handle, names):
 
 
 # ----------------------------------------------------------------------
-# prepare: everything the CPUs do
+# render: the stamps, on the GPU
 # ----------------------------------------------------------------------
-def prepare(config, output, index, *, chunk_size=None, stop=None):
-    """Render, metacal and fit shard ``index``; returns its tables path."""
+def render(config, output, index, *, chunk_size=None, stop=None):
+    """Render shard ``index`` on JAX's default device; returns its path."""
+    import h5py
     import jax
 
     if not jax.config.jax_enable_x64:
         raise ValueError("evaluation requires JAX_ENABLE_X64=1")
+    output = Path(output)
+    renderer = EvaluationRenderer(config)
+    signature = digest(render_identity(config, renderer))
+    target = rendered_path(output, index)
+    if target.exists():
+        _check(target, signature)
+        return target
+    stop = stop or StopRequest()
+    chunk_size = chunk_size or config.get("simulation.jax_batch_size")
+    rows = shard_rows(config, index)
+    first, m = int(rows[0]), len(rows)
+    n, npix = renderer.nobj, renderer.cfg.npix
+    scenes = config.get("evaluation.scenes")
+    rotations = config.get("evaluation.rotations_deg")
+    output_keys = tuple(config.get("model.output_keys"))
+    nrec = m * len(scenes) * len(rotations)
+    tables = {"TRUTH": columns(config)["TRUTH"]}
+    truth = {c.name: np.full((nrec,) + c.shape, _fill_value(c), dtype=np.dtype(c.dtype))
+             for c in tables["TRUTH"]}
+    # each distinct PSF stamp once, and which one every observation has
+    psf_stamps, distinct = [], {}
+    psf_index = np.full(nrec, -1, np.int32)
+    spent = {"render_seconds": 0.0}
+    began = time.monotonic()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".writing")
+    with h5py.File(tmp, "w") as handle:
+        galaxy = handle.create_dataset("galaxy", (nrec, npix, npix), "f4")
+        for start in range(first, first + m, chunk_size):
+            catalog_rows = np.arange(start, min(first + m, start + chunk_size))
+            object_uids = [digest([renderer.identity, int(r)]) for r in catalog_rows]
+            for s, scene in enumerate(scenes):
+                for k, angle in enumerate(rotations):
+                    stop.check()
+                    tick = time.perf_counter()
+                    block = renderer.render(scene["g1"], scene["g2"], angle, catalog_rows)
+                    spent["render_seconds"] += time.perf_counter() - tick
+                    base = (s * len(rotations) + k) * m + (start - first)
+                    where = slice(base, base + len(catalog_rows))
+                    galaxy[where] = block.galaxy
+                    for j, stamp in enumerate(block.psf):
+                        key = hashlib.sha256(np.ascontiguousarray(stamp)).digest()
+                        if key not in distinct:
+                            distinct[key] = len(psf_stamps)
+                            psf_stamps.append(stamp)
+                        psf_index[base + j] = distinct[key]
+                    values = dict(
+                        block.truth, record_id=(s * len(rotations) + k) * n + catalog_rows,
+                        catalog_row=catalog_rows, scene_id=s, rotation_id=k,
+                        rotation_deg=angle, object_uid=object_uids,
+                        observation_uid=[digest([uid, scene["g1"], scene["g2"], angle])
+                                         for uid in object_uids],
+                        **{f"label_{name}": block.labels[:, c]
+                           for c, name in enumerate(output_keys)})
+                    for key, value in values.items():
+                        truth[key][where] = value
+        if observation_recipe(config, renderer.psf_files) != renderer.recipe:
+            raise ValueError("evaluation inputs changed during the job")
+        handle.create_dataset("psf", data=np.stack(psf_stamps))
+        handle.create_dataset("psf_index", data=psf_index)
+        _write_tables(handle, tables, {"TRUTH": truth})
+        handle.attrs["identity"] = signature
+        device = jax.devices()[0]
+        handle.attrs["timing"] = _json({
+            **spent, "device": device.platform, "device_kind": device.device_kind,
+            "seconds": time.monotonic() - began})
+    _publish(tmp, target)
+    logger.info("rendered shard %d: %d observations of catalog rows %d-%d in %.0f s on the "
+                "%s", index, nrec, first, first + m - 1, spent["render_seconds"],
+                jax.devices()[0].platform)
+    return target
+
+
+# ----------------------------------------------------------------------
+# prepare: everything the CPUs do
+# ----------------------------------------------------------------------
+def prepare(config, output, index, *, stop=None):
+    """Metacal and fit the rendered shard ``index``; returns its tables path."""
+    import h5py
+
     output = Path(output)
     renderer = EvaluationRenderer(config)
     signature = digest(prepare_identity(config, renderer))
@@ -140,8 +230,12 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
     if target.exists():
         _check(target, signature)
         return target
+    source = rendered_path(output, index)
+    if not source.exists():
+        raise FileNotFoundError(f"{source}: shard {index} is not rendered")
+    _check(source, digest(render_identity(config, renderer)))
     stop = stop or StopRequest()
-    chunk_size = chunk_size or config.get("simulation.jax_batch_size")
+    chunk_size = config.get("simulation.jax_batch_size")
     estimators = set(config.get("evaluation.estimators"))
     tables = {name: cols for name, cols in columns(config).items() if name != "SHEARNET"}
     rows = shard_rows(config, index)
@@ -149,7 +243,6 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
     n = renderer.nobj
     scenes = config.get("evaluation.scenes")
     rotations = config.get("evaluation.rotations_deg")
-    output_keys = tuple(config.get("model.output_keys"))
     variants = _variants(config) if "shearnet" in estimators else ()
     nrec = m * len(scenes) * len(rotations)
     arrays = {name: {c.name: np.full((nrec,) + c.shape, _fill_value(c), dtype=np.dtype(c.dtype))
@@ -160,48 +253,36 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
                     psf=config.get("evaluation.metacal.psf"), estimators=tuple(estimators),
                     psf_model=config.get("evaluation.ngmix.psf_model"),
                     gal_model=config.get("evaluation.ngmix.gal_model"))
-    spent = {"render_seconds": 0.0, "psf_fits": 0, "psf_cpu_seconds": 0.0, "failures": 0}
+    spent = {"psf_fits": 0, "psf_cpu_seconds": 0.0, "failures": 0}
     began = time.monotonic()
-
-    def local(scene_id, rotation_id, catalog_row):
-        return (scene_id * len(rotations) + rotation_id) * m + (catalog_row - first)
 
     def put(table, i, values):
         for key, value in values.items():
             arrays[table][key][i] = value
 
-    def tasks():
+    def tasks(rendered):
         """One task per galaxy: every observation of it in the shard."""
+        galaxy, psf_table = rendered["galaxy"], rendered["psf"][...]
+        psf_index = rendered["psf_index"][...]
+        truth = arrays["TRUTH"]
         for start in range(first, first + m, chunk_size):
             catalog_rows = np.arange(start, min(first + m, start + chunk_size))
             pending = {int(r): [] for r in catalog_rows}
-            for s, scene in enumerate(scenes):
-                for k, angle in enumerate(rotations):
-                    stop.check()
-                    tick = time.perf_counter()
-                    block = renderer.render(scene["g1"], scene["g2"], angle, catalog_rows)
-                    spent["render_seconds"] += time.perf_counter() - tick
-                    observations = renderer.observations(block.galaxy, block.psf)
-                    stamps = stamp_observables(block.galaxy,
-                                               config.get("simulation.noise_sigma"))
-                    for j, catalog_row in enumerate(catalog_rows):
-                        record = (s * len(rotations) + k) * n + int(catalog_row)
-                        object_uid = digest([renderer.identity, int(catalog_row)])
-                        uid = digest([object_uid, scene["g1"], scene["g2"], angle])
-                        keys = dict(record_id=record, catalog_row=catalog_row, scene_id=s,
-                                    rotation_id=k, object_uid=object_uid,
-                                    observation_uid=uid)
-                        i = local(s, k, int(catalog_row))
-                        put("TRUTH", i, dict(keys, rotation_deg=angle, **{
-                            name: values[j] for name, values in block.truth.items()
-                            if name not in keys}))
-                        put("TRUTH", i, {f"label_{name}": block.labels[j, c]
-                                         for c, name in enumerate(output_keys)})
-                        put("STAMP", i, dict(keys, **{name: values[j]
-                                                      for name, values in stamps.items()}))
-                        if "NGMIX" in arrays:
-                            put("NGMIX", i, keys)
-                        pending[int(catalog_row)].append((record, uid, observations[j]))
+            for block in range(len(scenes) * len(rotations)):
+                stop.check()
+                base = block * m + (start - first)
+                where = slice(base, base + len(catalog_rows))
+                stamps = galaxy[where]
+                observations = renderer.observations(stamps, psf_table[psf_index[where]])
+                keys = {c.name: truth[c.name][where] for c in schema.KEY_COLUMNS}
+                put("STAMP", where, dict(keys, **stamp_observables(
+                    stamps, config.get("simulation.noise_sigma"))))
+                if "NGMIX" in arrays:
+                    put("NGMIX", where, keys)
+                for j, catalog_row in enumerate(catalog_rows):
+                    pending[int(catalog_row)].append((int(keys["record_id"][j]),
+                                                      keys["observation_uid"][j].decode(),
+                                                      observations[j]))
             for catalog_row, observations in pending.items():
                 object_uid = digest([renderer.identity, catalog_row])
                 yield catalog_row, dict(settings, object_uid=object_uid,
@@ -210,7 +291,6 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
     output.joinpath("prepare").mkdir(parents=True, exist_ok=True)
     images = None
     if variants:
-        import h5py
         images_tmp = images_path(output, index).with_suffix(".writing")
         images = h5py.File(images_tmp, "w")
         npix = renderer.cfg.npix
@@ -220,8 +300,11 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
         psf_stamps, distinct = [], {}
         psf_index = np.full((nrec, len(variants)), -1, np.int32)
     try:
-        with Workers(workers) as pool:
-            for completed in pool.map(tasks(), stop):
+        with h5py.File(source, "r") as rendered, Workers(workers) as pool:
+            for c in tables["TRUTH"]:
+                arrays["TRUTH"][c.name][...] = rendered["TRUTH"][c.name][...]
+            render_timing = rendered.attrs["timing"]
+            for completed in pool.map(tasks(rendered), stop):
                 if completed is None:
                     continue
                 _, result = completed
@@ -250,8 +333,6 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
         stop.check()
         if not filled.all():
             raise RuntimeError(f"shard {index} ended with missing observations")
-        if observation_recipe(config, renderer.psf_files) != renderer.recipe:
-            raise ValueError("evaluation inputs changed during the job")
         if images is not None:
             images.create_dataset("psf", data=np.stack(psf_stamps).astype(np.float32))
             images.create_dataset("psf_index", data=psf_index)
@@ -259,21 +340,22 @@ def prepare(config, output, index, *, chunk_size=None, stop=None):
             images.close()
             images = None
             _publish(images_tmp, images_path(output, index))
-        import h5py
         tmp = target.with_suffix(".writing")
         with h5py.File(tmp, "w") as handle:
             _write_tables(handle, tables, arrays)
             handle.attrs["identity"] = signature
             handle.attrs["first_row"] = first
             handle.attrs["rows"] = m
+            handle.attrs["render_timing"] = render_timing
             handle.attrs["timing"] = _json({
                 **spent, "workers": workers, "cpus": len(os.sched_getaffinity(0)),
-                "cpu_model": _cpu_model(), "device": jax.devices()[0].platform,
-                "seconds": time.monotonic() - began})
+                "cpu_model": _cpu_model(), "seconds": time.monotonic() - began})
         _publish(tmp, target)
     finally:
         if images is not None:
             images.close()
+    if not config.get("evaluation.keep_images"):
+        source.unlink()
     logger.info("prepared shard %d: %d observations of catalog rows %d-%d", index, nrec,
                 first, first + m - 1)
     return target
@@ -465,7 +547,7 @@ def assemble(config, output, run=None):
             raise ValueError("ShearNet measurements need the training run")
         checkpoint = file_digest(run.best_params)
     writer = CatalogWriter(output / ".assembly", tables, work["records"])
-    prepare_timing, predict_timing = [], []
+    render_timing, prepare_timing, predict_timing = [], [], []
     for index in range(count):
         path = tables_path(output, index)
         if not path.exists():
@@ -474,6 +556,7 @@ def assemble(config, output, run=None):
         with h5py.File(path, "r") as handle:
             values = _read_tables(handle, [name for name in tables if name != "SHEARNET"])
             prepare_timing.append(json.loads(handle.attrs["timing"]))
+            render_timing.append(json.loads(handle.attrs["render_timing"]))
         ids = values["TRUTH"]["record_id"]
         for name, table in values.items():
             writer.fill(name, ids, table)
@@ -499,14 +582,14 @@ def assemble(config, output, run=None):
               "SCHEMAV": (schema.SCHEMA_VERSION, "catalog layout version"),
               "RUNNAME": (config.get("run_options.run_name"), "run"),
               "DATE": (date_path.read_text(), "evaluation created, UTC"),
-              "BACKEND": (f"jax-galsim/{prepare_timing[0]['device']}",
+              "BACKEND": (f"jax-galsim/{render_timing[0]['device']}",
                           "renderer and its device"),
               "PSFMODE": (config.get("simulation.psf.mode"), "PSF source"),
               "X64": (True, "rendering precision"),
               "ESTIMATR": (",".join(e for e in ("shearnet", "ngmix") if e in estimators),
                            "estimators"),
               "OBSSHA": (renderer.identity, ""),
-              "IMPLSHA": (digest(identity["implementation"]), ""),
+              "IMPLSHA": (digest(identity["render"]["implementation"]), ""),
               "NOBJ": (work["objects"], "objects per scene and rotation"),
               "NRECORD": (work["records"], "complete observations"),
               "NSCENE": (len(scenes), "scenes"), "NROT": (len(rotations), "rotations"),
@@ -517,11 +600,13 @@ def assemble(config, output, run=None):
         header["CKPTSHA"] = (checkpoint, "")
         header["CKPTEPO"] = (run.read_manifest()["checkpoint"]["epoch"], "model epoch")
     timing = {
-        "ngmix.device": prepare_timing[0]["device"],
+        "render.device": render_timing[0]["device"],
+        "render.device_kind": render_timing[0]["device_kind"],
+        "render.render_seconds": sum(t["render_seconds"] for t in render_timing),
+        "render.task_seconds": [t["seconds"] for t in render_timing],
         "ngmix.cpu_model": prepare_timing[0]["cpu_model"],
         "ngmix.cpus": max(t["cpus"] for t in prepare_timing),
         "ngmix.workers": max(t["workers"] for t in prepare_timing),
-        "ngmix.render_seconds": sum(t["render_seconds"] for t in prepare_timing),
         "ngmix.ngmix_psf_fits": sum(t["psf_fits"] for t in prepare_timing),
         "ngmix.ngmix_psf_cpu_seconds": sum(t["psf_cpu_seconds"] for t in prepare_timing),
         "ngmix.failures_raised": sum(t["failures"] for t in prepare_timing),
@@ -541,9 +626,9 @@ def assemble(config, output, run=None):
             **{f"shearnet.{k}": v for k, v in first.items()
                if k.startswith("shearnet_benchmark_")}})
     timing["note"] = (
-        "ngmix.* is the prepare stage: rendering on its device, making the metacal products "
-        "both estimators use, and the ngmix fits, summed over shards (cpus and workers are "
-        "per task). ngmix fitted each distinct PSF stamp once per galaxy: ngmix_psf_fits "
+        "render.* is the render stage: the noisy stamps, drawn on its device, summed over "
+        "shards. ngmix.* is the prepare stage: making the metacal products both estimators "
+        "use, and the ngmix fits, summed over shards (cpus and workers are per task). ngmix fitted each distinct PSF stamp once per galaxy: ngmix_psf_fits "
         "fits took ngmix_psf_cpu_seconds, which the NGMIX *_psf_cpu_seconds columns sum to; "
         "*_psf_uncached_cpu_seconds estimate a refit everywhere. shearnet.* is the GPU "
         "stage: inference on the prepared stamps (compilation kept out), summed over shards; "
@@ -625,7 +710,9 @@ def evaluate(config, output, *, run=None, resume=False, chunk_size=None, stop=No
         try:
             count = shard_count(config)
             for index in range(count):
-                prepare(config, output, index, chunk_size=chunk_size, stop=stop)
+                if not tables_path(output, index).exists():
+                    render(config, output, index, chunk_size=chunk_size, stop=stop)
+                prepare(config, output, index, stop=stop)
             if "shearnet" in config.get("evaluation.estimators"):
                 from .predictor import RunPredictor
                 predictor = None

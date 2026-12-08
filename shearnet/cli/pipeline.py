@@ -13,15 +13,17 @@ stage only its unfinished shards -- with any resources changed on the command
 line. ``--rerun`` runs a finished stage again, setting its results aside.
 
 ``submit`` makes a new ``generation-*`` directory under the config's
-``run_options.outdir`` and submits four jobs (see
+``run_options.outdir`` and submits five jobs (see
 :mod:`shearnet.evaluation.service` for what the evaluation stages do):
 
 * ``train``     GPU; or, with ``--training DIR``, a completed training of the
                 same configuration is copied in and nothing is trained;
-* ``prepare``   a CPU array, one task per shard, right away;
+* ``render``    a GPU array, one task per shard, right away;
+* ``prepare``   a CPU array, task *i* starting when shard *i* is rendered
+                (``aftercorr``);
 * ``shearnet``  a GPU array, task *i* starting when training is done and shard
-                *i* is prepared (``aftercorr``);
-* ``merge``     the catalog, after both arrays.
+                *i* is prepared;
+* ``merge``     the catalog, after the prepare and shearnet arrays.
 
 Every job reads its data from files the stage before it wrote, so a GPU job
 never waits for CPU work. ``--time`` is the limit of the training job; the other
@@ -43,27 +45,29 @@ from ..artifacts.runs import RunDir, write_json
 from ..config import Config
 from ..evaluation.identity import file_digest
 
-STAGES = ("train", "prepare", "shearnet", "merge")
+STAGES = ("train", "render", "prepare", "shearnet", "merge")
 #: Stages submitted as Slurm arrays, one task per shard.
-ARRAYS = ("prepare", "shearnet")
+ARRAYS = ("render", "prepare", "shearnet")
 #: ``{stage: {dependency: kind}}``: ``afterok`` waits for the whole job,
 #: ``aftercorr`` for the array task with the same index.
-DEPENDENCIES = {"train": {}, "prepare": {},
+DEPENDENCIES = {"train": {}, "render": {}, "prepare": {"render": "aftercorr"},
                 "shearnet": {"train": "afterok", "prepare": "aftercorr"},
                 "merge": {"prepare": "afterok", "shearnet": "afterok"}}
 #: Per-stage requests; override any of them with ``--resources FILE`` (JSON).
 #:
-#: ``prepare`` renders on its CPUs and runs one ngmix worker per core, ~0.5 GB
-#: each (a worker imports ShearNet, so JAX and Flax come with it). ngmix costs
-#: ~1 CPU-hour per 1000 observations (UT4: 4M observations, ~4000 CPU-hours), so
-#: 20 shards on 64 cores are ~3 h each. ``shearnet`` only reads stamps and runs
-#: the network: one A100 (as on NERSC Perlmutter, for the timing comparison)
-#: and a few cores to read the next block while the GPU works. The merge reads
-#: one shard at a time into a memory-mapped catalog.
+#: ``render`` draws the stamps on any GPU. ``prepare`` runs one metacal and
+#: ngmix worker per core, ~0.5 GB each (a worker imports ShearNet, so JAX and
+#: Flax come with it); it costs ~0.13 CPU-hours per 1000 observations (UT4: 4M
+#: observations, ~500 CPU-hours), so 20 shards on 64 cores are ~25 min each.
+#: ``shearnet`` only reads stamps and runs the network: one A100 (as on NERSC
+#: Perlmutter, for the timing comparison) and a few cores to read the next block
+#: while the GPU works. The merge reads one shard at a time into a memory-mapped
+#: catalog.
 DEFAULT_RESOURCES = {
     "train": {"cpus": 8, "memory": "128G", "gres": "gpu:1"},
-    "prepare": {"cpus": 64, "memory": "128G", "time": "12:00:00"},
-    "shearnet": {"cpus": 4, "memory": "64G", "gres": "gpu:A100:1", "time": "04:00:00"},
+    "render": {"cpus": 4, "memory": "32G", "gres": "gpu:1", "time": "04:00:00"},
+    "prepare": {"cpus": 64, "memory": "64G", "time": "12:00:00"},
+    "shearnet": {"cpus": 4, "memory": "32G", "gres": "gpu:A100:1", "time": "04:00:00"},
     "merge": {"cpus": 1, "memory": "32G", "time": "02:00:00"},
 }
 #: Resource settings a stage accepts; ``throttle`` caps an array's running tasks.
@@ -134,10 +138,12 @@ def shards(root):
 
 
 def missing(root, stage):
-    """Shard indices of an array stage without their finished file."""
-    from ..evaluation.shards import predictions_path, tables_path
-    path = tables_path if stage == "prepare" else predictions_path
-    return [i for i in range(shards(root)) if not path(root, i).exists()]
+    """Shard indices of an array stage without their finished file (a shard
+    is rendered once it is prepared, as its rendered stamps are deleted then)."""
+    from ..evaluation.shards import predictions_path, rendered_path, tables_path
+    paths = {"render": (rendered_path, tables_path), "prepare": (tables_path,),
+             "shearnet": (predictions_path,)}[stage]
+    return [i for i in range(shards(root)) if not any(p(root, i).exists() for p in paths)]
 
 
 def completed(root, stage):
@@ -265,8 +271,9 @@ def change_resources(manifest, root, changes):
 
 #: Stages that can be run again on their own. Training is never redone in
 #: place; redoing a stage redoes the stages that read its files.
-RERUNNABLE = ("prepare", "shearnet", "merge")
-DOWNSTREAM = {"prepare": ("shearnet", "merge"), "shearnet": ("merge",), "merge": ()}
+RERUNNABLE = ("render", "prepare", "shearnet", "merge")
+DOWNSTREAM = {"render": ("prepare", "shearnet", "merge"), "prepare": ("shearnet", "merge"),
+              "shearnet": ("merge",), "merge": ()}
 
 
 def set_aside(root, stages):
@@ -278,13 +285,15 @@ def set_aside(root, stages):
         raise ValueError(f"only {', '.join(RERUNNABLE)} can be rerun")
     for stage in list(stages):
         stages.update(DOWNSTREAM[stage])
-    if "shearnet" in stages and "prepare" not in stages:
-        from ..evaluation.shards import images_path
-        gone = [i for i in range(shards(root)) if not images_path(root, i).exists()]
-        if gone:
-            raise ValueError(f"the stamps of {len(gone)} shards were deleted after ShearNet "
-                             "measured them (evaluation.keep_images is off): rerun prepare "
-                             "too")
+    from ..evaluation.shards import images_path, rendered_path
+    for stage, upstream, path, reader in (("shearnet", "prepare", images_path, "ShearNet"),
+                                          ("prepare", "render", rendered_path, "prepare")):
+        if stage in stages and upstream not in stages:
+            gone = [i for i in range(shards(root)) if not path(root, i).exists()]
+            if gone:
+                raise ValueError(f"the stamps of {len(gone)} shards were deleted after "
+                                 f"{reader} used them (evaluation.keep_images is off): rerun "
+                                 f"{upstream} too")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for stage in sorted(stages):
         if stage == "merge":
@@ -507,7 +516,7 @@ def stage(root, name):
     if file_digest(root / "config.yaml") != manifest["config_sha256"]:
         raise ValueError("pipeline configuration changed")
     config = Config.from_file(root / "config.yaml")
-    if name in ("train", "shearnet") and "gpu" in manifest["resources"][name].get("gres", ""):
+    if name in ("train", "render", "shearnet") and "gpu" in manifest["resources"][name].get("gres", ""):
         import jax
         if not any(device.platform == "gpu" for device in jax.devices()):
             raise RuntimeError("this stage requested a GPU, but JAX cannot use one; check the "
@@ -519,7 +528,9 @@ def stage(root, name):
     elif name in ARRAYS:
         index = int(os.environ["SLURM_ARRAY_TASK_ID"])
         with StopRequest() as stop:
-            if name == "prepare":
+            if name == "render":
+                service.render(config, root, index, stop=stop)
+            elif name == "prepare":
                 service.prepare(config, root, index, stop=stop)
             else:
                 service.predict(config, root, index, RunDir(root / "training"), stop=stop)

@@ -14,6 +14,14 @@ They differ only in `simulation.*`, plus `training.response.orbit_weight: 0`
 in UT1, where rotating a circular PSF is a no-op. `tests/test_paper_configs.py`
 holds them to that. Each opens with what it changes and why.
 
+Variants run a unit test again with one thing changed, in their own run
+directory; the same test holds each to its one change:
+
+| file | is | changes |
+|---|---|---|
+| `unit_tests/{second,third,fourth}_worstpsf.yaml` | UT2-UT4 | the worst PSF: one Abell 3411 exposure's PSFEx model |
+| `unit_tests/fourth_gaussgal.yaml` | UT4 | Gaussian galaxies (`simulation.gal_model: gauss`), which ngmix's Gaussian fit models exactly |
+
 The ngmix baseline fits the PSF with `em5`, a five-Gaussian mixture, as LITB
 III does. A single Gaussian cannot represent the SuperBIT PSFEx profiles: ngmix's
 measured R^PSF then stops describing its actual PSF leakage and the R^PSF
@@ -40,7 +48,8 @@ bash scripts/shearnet.sbatch configs/paper/unit_tests/fourth.yaml --time 4-00:00
 ```
 
 Each submission creates a generation beneath its run directory and submits
-training, ShearNet evaluation, independent CPU ngmix evaluation, and merging.
+training, rendering, the metacal and ngmix preparation, ShearNet's measurement,
+and the merge.
 The dispatcher log prints the generation path. Its `merged.fits` is the input
 for the plotting repository. `shearnet-pipeline status CONFIG` shows where each
 stage is; after an interruption, `shearnet-pipeline resume CONFIG` (with e.g.

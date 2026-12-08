@@ -1,6 +1,7 @@
 """Evaluate a trained model and ngmix on the same stamps, resumably.
 
     shearnet-eval --config C --output DIR --run RUN            # every stage, here
+    shearnet-eval ... --stage render --shard 3                 # one shard's stamps
     shearnet-eval ... --stage prepare --shard 3                # one shard's CPU work
     shearnet-eval ... --stage shearnet --shard 3               # one shard on the GPU
     shearnet-eval ... --stage assemble                         # the catalog
@@ -22,9 +23,10 @@ def main(argv=None):
     parser.add_argument("--config", required=True, help="complete experiment configuration")
     parser.add_argument("--output", required=True, help="evaluation directory")
     parser.add_argument("--run", help="completed training directory; required for ShearNet")
-    parser.add_argument("--stage", choices=("prepare", "shearnet", "assemble"),
+    parser.add_argument("--stage", choices=("render", "prepare", "shearnet", "assemble"),
                         help="run one stage (default: all of them)")
-    parser.add_argument("--shard", type=int, help="the shard a prepare/shearnet stage runs")
+    parser.add_argument("--shard", type=int, help="the shard a render, prepare or shearnet "
+                        "stage runs")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--chunk-size", type=int,
                         help="galaxies rendered at a time (default: simulation.jax_batch_size)")
@@ -32,13 +34,13 @@ def main(argv=None):
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
     configure_logging(level=logging.WARNING if args.quiet else logging.INFO, force=True)
-    if (args.stage in ("prepare", "shearnet")) != (args.shard is not None):
-        parser.error("--shard goes with --stage prepare or --stage shearnet")
+    if (args.stage in ("render", "prepare", "shearnet")) != (args.shard is not None):
+        parser.error("--shard goes with --stage render, prepare or shearnet")
     try:
         config = Config.from_file(args.config)
         run = RunDir(args.run) if args.run else None
         if "shearnet" in config.get("evaluation.estimators"):
-            if run is None and args.stage != "prepare":
+            if run is None and args.stage not in ("render", "prepare"):
                 parser.error("ShearNet needs --run")
             if run is not None:
                 run.require_completed()
@@ -58,9 +60,11 @@ def main(argv=None):
             print(service.assemble(config, args.output, run))
         else:
             with StopRequest() as stop:
-                if args.stage == "prepare":
-                    service.prepare(config, args.output, args.shard,
-                                    chunk_size=args.chunk_size, stop=stop)
+                if args.stage == "render":
+                    service.render(config, args.output, args.shard,
+                                   chunk_size=args.chunk_size, stop=stop)
+                elif args.stage == "prepare":
+                    service.prepare(config, args.output, args.shard, stop=stop)
                 else:
                     service.predict(config, args.output, args.shard, run, stop=stop)
     except Interrupted as exc:

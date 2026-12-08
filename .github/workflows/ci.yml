@@ -34,6 +34,5 @@ jobs:
       - name: Smoke run (train + evaluate)
         run: |
           shearnet-train --config configs/smoke.yaml --run runs/smoke
-          shearnet-eval --config configs/smoke.yaml --run runs/smoke --estimator shearnet --output results/smoke/shearnet
-          shearnet-eval --config configs/smoke.yaml --estimator ngmix --output results/smoke/ngmix
-          shearnet-merge --shearnet results/smoke/shearnet/shearnet.fits --ngmix results/smoke/ngmix/ngmix.fits --output results/smoke/merged.fits
+          shearnet-eval --config configs/smoke.yaml --run runs/smoke --output results/smoke
+          test -s results/smoke/merged.fits

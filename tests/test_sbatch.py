@@ -63,23 +63,26 @@ def test_split_graph_and_cpu_resource_isolation(experiment):
     root = pipeline.submit(config, base)
     jobs = json.loads((root / "pipeline.json").read_text())["jobs"]
     calls = {args[-1]: args for args in slurm.submissions}
-    # ShearNet task i waits for training and for shard i, nothing else
+    # prepare task i waits for shard i to be rendered; ShearNet task i for
+    # training and for shard i to be prepared, nothing else
+    assert f"--dependency=aftercorr:{jobs['render']}" in calls["prepare"]
     assert (f"--dependency=afterok:{jobs['train']},aftercorr:{jobs['prepare']}"
             in calls["shearnet"])
     assert (f"--dependency=afterok:{jobs['prepare']},afterok:{jobs['shearnet']}"
             in calls["merge"])
-    assert not any(a.startswith("--dependency") for a in calls["prepare"])
+    for name in ("train", "render"):
+        assert not any(a.startswith("--dependency") for a in calls[name])
     # one task per shard (evaluation.shards defaults to 20)
-    for name in ("prepare", "shearnet"):
+    for name in ("render", "prepare", "shearnet"):
         assert "--array=0-19" in calls[name]
         assert f"--output={root}/logs/{name}-%A_%a.out" in calls[name]
     for name in ("prepare", "merge"):
         assert "--gres=none" in calls[name]
-    assert "--gres=gpu:1" in calls["train"]
+    assert "--gres=gpu:1" in calls["train"] and "--gres=gpu:1" in calls["render"]
     # the GPU stage only reads stamps and runs the network, on one A100
     assert "--gres=gpu:A100:1" in calls["shearnet"]
-    assert "--cpus-per-task=4" in calls["shearnet"] and "--mem=64G" in calls["shearnet"]
-    assert "--cpus-per-task=64" in calls["prepare"] and "--mem=128G" in calls["prepare"]
+    assert "--cpus-per-task=4" in calls["shearnet"] and "--mem=32G" in calls["shearnet"]
+    assert "--cpus-per-task=64" in calls["prepare"] and "--mem=64G" in calls["prepare"]
     assert "--time=12:00:00" in calls["prepare"] and "--partition=short" in calls["prepare"]
     assert all(j["reason"] != "JobHeldUser" for j in slurm.jobs.values())
     assert (root / "code/shearnet/evaluation/service.py").is_file()
@@ -94,7 +97,7 @@ def test_partial_submission_is_adopted_without_duplicate_jobs(experiment):
         pipeline.submit(config, base)
     root = next(base.glob("generation-*"))
     pipeline.resume(root)
-    assert len(slurm.submissions) == 4
+    assert len(slurm.submissions) == 5
     assert all(j["reason"] != "JobHeldUser" for j in slurm.jobs.values())
 
 
@@ -108,7 +111,7 @@ def test_resume_repairs_failed_dependencies(experiment):
     assert new["train"] != old["train"]
     assert new["shearnet"] != old["shearnet"]
     assert new["merge"] != old["merge"]
-    assert new["prepare"] == old["prepare"]
+    assert new["render"] == old["render"] and new["prepare"] == old["prepare"]
 
 
 def test_overwrite_creates_a_generation_without_removing_results(experiment):
@@ -141,9 +144,10 @@ def test_gpu_stage_refuses_a_cpu_only_jax_installation(experiment, monkeypatch):
     _, config, base = experiment
     root = pipeline.submit(config, base)
     monkeypatch.setattr(jax, "devices", lambda: [SimpleNamespace(platform="cpu")])
-    with pytest.raises(RuntimeError, match="requested a GPU"):
-        pipeline.stage(root, "train")
-    assert not (root / "training").exists()
+    for stage in ("train", "render", "shearnet"):
+        with pytest.raises(RuntimeError, match="requested a GPU"):
+            pipeline.stage(root, stage)
+    assert not (root / "training").exists() and not (root / "render").exists()
 
 
 def test_submit_from_the_login_node_takes_its_time_limit(experiment, monkeypatch):
@@ -155,7 +159,7 @@ def test_submit_from_the_login_node_takes_its_time_limit(experiment, monkeypatch
     assert "--time=3-00:00:00" in calls["train"] and "--partition=long" in calls["train"]
     # the other stages keep their own limits
     assert "--time=12:00:00" in calls["prepare"] and "--partition=short" in calls["prepare"]
-    assert "--time=04:00:00" in calls["shearnet"]
+    assert "--time=04:00:00" in calls["render"] and "--time=04:00:00" in calls["shearnet"]
     assert "--time=02:00:00" in calls["merge"]
     with pytest.raises(ValueError):
         pipeline.submit(config, base / "other", time_limit="soon")
@@ -199,8 +203,8 @@ def test_status_explains_an_oom_and_resume_raises_the_memory(experiment, capsys)
     capsys.readouterr()
     pipeline.status(base)
     shown = capsys.readouterr().out
-    assert f"stopped: job {killed} ran out of memory at 128G; 0/20 shards done" in shown
-    assert f"shearnet-pipeline resume {root} --memory prepare=256G" in shown
+    assert f"stopped: job {killed} ran out of memory at 64G; 0/20 shards done" in shown
+    assert f"shearnet-pipeline resume {root} --memory prepare=128G" in shown
 
     # the stages after it wait on the dead job, so they are replaced along with it
     jobs = json.loads((root / "pipeline.json").read_text())["jobs"]
@@ -245,7 +249,7 @@ def test_resources_of_a_queued_stage_are_not_changed_behind_its_back(experiment)
     with pytest.raises(RuntimeError, match="scancel it first"):
         pipeline.resume(root, {"prepare": {"memory": "96G"}})
     resources = json.loads((root / "pipeline.json").read_text())["resources"]
-    assert resources["prepare"]["memory"] == "128G"
+    assert resources["prepare"]["memory"] == "64G"
 
 
 def test_the_partition_follows_slurms_own_limits(experiment):
@@ -273,8 +277,10 @@ def test_the_partition_follows_slurms_own_limits(experiment):
 
 
 def _complete(slurm, root, stage, images=True):
-    """Mark a stage finished on disk and take its job out of the queue."""
-    from shearnet.evaluation.shards import images_path, predictions_path, tables_path
+    """Mark a stage finished on disk and take its job out of the queue; without
+    ``images``, the stamps were deleted after the next stage used them."""
+    from shearnet.evaluation.shards import (images_path, predictions_path, rendered_path,
+                                            tables_path)
     if stage == "merge":
         (root / "merged.fits").write_text("old merge")
         (root / "merge.completed").write_text("complete\n")
@@ -283,8 +289,10 @@ def _complete(slurm, root, stage, images=True):
         (root / "training/status.json").write_text(json.dumps({"state": "completed"}))
     else:
         for index in range(20):
-            files = ([tables_path(root, index)] + ([images_path(root, index)] if images else [])
-                     if stage == "prepare" else [predictions_path(root, index)])
+            files = {"render": [rendered_path(root, index)] if images else [],
+                     "prepare": [tables_path(root, index)]
+                     + ([images_path(root, index)] if images else []),
+                     "shearnet": [predictions_path(root, index)]}[stage]
             for path in files:
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(stage)
@@ -313,21 +321,33 @@ def test_rerun_measures_again_on_new_hardware_and_keeps_the_rest(experiment):
     assert not (root / "merged.fits").exists()
     assert (root / "training/status.json").is_file()
     assert len(list((root / "prepare").glob("shard-*.h5"))) == 20
+    # rendering is kept too, so preparing could also run again on its own
+    before = len(slurm.submissions)
+    _finish(slurm, root, "shearnet", "COMPLETED")
+    _finish(slurm, root, "merge", "COMPLETED")
+    pipeline.resume(root, rerun=["prepare"])
+    calls = {args[-1]: args for args in slurm.submissions[before:]}
+    assert set(calls) == {"prepare", "shearnet", "merge"}
+    assert not any(a.startswith("--dependency") for a in calls["prepare"])
 
 
-def test_rerunning_prepare_redoes_everything_that_reads_it(experiment):
+def test_rerunning_render_redoes_everything_that_reads_it(experiment):
     slurm, config, base = experiment
     root = pipeline.submit(config, base)
     for stage in pipeline.STAGES:
         _complete(slurm, root, stage, images=False)
-    # the stamps were deleted after ShearNet measured them: it cannot run alone
+    assert pipeline.completed(root, "render")  # its stamps are gone once prepared
+    # the stamps were deleted once used: a stage cannot run again without its source
     with pytest.raises(ValueError, match="rerun prepare too"):
         pipeline.resume(root, rerun=["shearnet"])
+    with pytest.raises(ValueError, match="rerun render too"):
+        pipeline.resume(root, rerun=["prepare"])
     before = len(slurm.submissions)
-    pipeline.resume(root, rerun=["prepare"])
+    pipeline.resume(root, rerun=["render"])
     calls = {args[-1]: args for args in slurm.submissions[before:]}
-    assert set(calls) == {"prepare", "shearnet", "merge"}
+    assert set(calls) == {"render", "prepare", "shearnet", "merge"}
     jobs = json.loads((root / "pipeline.json").read_text())["jobs"]
+    assert f"--dependency=aftercorr:{jobs['render']}" in calls["prepare"]
     assert f"--dependency=aftercorr:{jobs['prepare']}" in calls["shearnet"]
     assert len(list(next(root.glob("prepare.replaced-*")).glob("shard-*.h5"))) == 20
 
@@ -336,6 +356,7 @@ def test_resume_submits_only_the_unfinished_shards(experiment):
     from shearnet.evaluation.shards import tables_path
     slurm, config, base = experiment
     root = pipeline.submit(config, base)
+    _complete(slurm, root, "render")
     for index in (0, 1, 2, 5, 19):
         tables_path(root, index).parent.mkdir(exist_ok=True)
         tables_path(root, index).write_text("done")
@@ -348,6 +369,7 @@ def test_resume_submits_only_the_unfinished_shards(experiment):
     calls = {args[-1]: args for args in slurm.submissions[before:]}
     assert "--array=3-4,6-18" in calls["prepare"]
     assert "--time=20:00:00" in calls["prepare"]
+    assert not any(a.startswith("--dependency") for a in calls["prepare"])
     # ShearNet still runs every shard, each after its own
     assert "--array=0-19" in calls["shearnet"]
 
@@ -365,7 +387,7 @@ def test_a_completed_training_is_copied_instead_of_trained_again(experiment, tmp
     (training / "status.json").write_text(json.dumps({"state": "completed"}))
     root = pipeline.submit(config, base, training=training)
     calls = {args[-1]: args for args in slurm.submissions}
-    assert set(calls) == {"prepare", "shearnet", "merge"}
+    assert set(calls) == {"render", "prepare", "shearnet", "merge"}
     jobs = json.loads((root / "pipeline.json").read_text())["jobs"]
     assert f"--dependency=aftercorr:{jobs['prepare']}" in calls["shearnet"]
     assert (root / "training/model/best.msgpack").is_file()

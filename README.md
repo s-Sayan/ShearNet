@@ -83,14 +83,17 @@ runs/my/
 
 ## Evaluation and recovery
 
-The evaluation runs in three stages, each of which `shearnet-pipeline` submits
+The evaluation runs in four stages, each of which `shearnet-pipeline` submits
 as its own Slurm job:
 
-* **prepare** (CPUs; a Slurm array, one task per shard of `evaluation.shards`)
-  renders the shard's galaxies in every scene and ring station, makes their
-  metacal products, fits them with ngmix, and writes the shard's rows and the
-  stamps ShearNet will be shown as HDF5 (`prepare/shard-NNNN.h5`,
-  `prepare/images-NNNN.h5`);
+* **render** (a GPU array, one task per shard of `evaluation.shards`) renders
+  the shard's galaxies in every scene and ring station and writes their noisy
+  galaxy and PSF stamps and truth as HDF5 (`render/shard-NNNN.h5`);
+* **prepare** (a CPU array, each task starting as soon as its shard is
+  rendered) makes the metacal products of those stamps, fits them with ngmix,
+  and writes the shard's rows and the stamps ShearNet will be shown
+  (`prepare/shard-NNNN.h5`, `prepare/images-NNNN.h5`); it then deletes the
+  rendered stamps unless `evaluation.keep_images`;
 * **shearnet** (a GPU array, each task starting as soon as its shard is
   prepared) runs the network on those stamps and nothing else, so the GPU never
   waits for CPU work; it then deletes the stamps unless `evaluation.keep_images`;
@@ -99,7 +102,7 @@ as its own Slurm job:
 ```bash
 export JAX_ENABLE_X64=1
 shearnet-eval --config my.yaml --run runs/my --output results/my             # all of it
-shearnet-eval --config my.yaml --output results/my --stage prepare --shard 0  # one shard
+shearnet-eval --config my.yaml --output results/my --stage render --shard 0   # one shard
 ```
 
 Add `--resume` to continue an interrupted evaluation in the same output
@@ -145,10 +148,11 @@ done
 ```
 
 `sbatch --time=4-00:00:00 scripts/shearnet.sbatch CONFIG` also works; it submits
-from a one-CPU job instead. Either way the dispatcher submits GPU training; the
-`prepare` CPU array (render, metacal and ngmix, one task per shard) right away;
-the `shearnet` GPU array, task *i* starting once training is done and shard *i*
-is prepared (`aftercorr`); and the CPU `merge` after both arrays. Every job
+from a one-CPU job instead. Either way the dispatcher submits GPU training and
+the `render` GPU array (one task per shard) right away; the `prepare` CPU array
+(metacal and ngmix), task *i* starting once shard *i* is rendered
+(`aftercorr`); the `shearnet` GPU array, task *i* starting once training is
+done and shard *i* is prepared; and the CPU `merge` after the last two. Every job
 reads what the one before it wrote, so a GPU job never waits for CPU work.
 `--training DIR` evaluates a completed training of the same configuration (for
 example another generation's `training/`) instead of training again.
@@ -158,10 +162,11 @@ configured run directory, with a frozen copy of the package and resolved configu
 `--overwrite` starts a new generation; it does not delete previous results.
 
 The log prints the generation directory. Its outputs are `training/`,
-`prepare/` and `shearnet/` (the shards) and `merged.fits`. A UT4 evaluation (4M
-observations) holds up to ~450 GB of stamps while it runs; each shard's are
-deleted once ShearNet has measured them (`evaluation.keep_images: true` keeps
-them). Put `run_options.outdir` on scratch.
+`render/`, `prepare/` and `shearnet/` (the shards) and `merged.fits`. A UT4
+evaluation (4M observations) holds up to ~500 GB of stamps while it runs; a
+shard's rendered stamps are deleted once it is prepared, and its metacal stamps
+once ShearNet has measured them (`evaluation.keep_images: true` keeps both). Put
+`run_options.outdir` on scratch.
 
 Both commands take the config you submitted and use its newest generation (a
 run directory or a generation directory works too):
@@ -183,8 +188,8 @@ is unsuitable. Turing scratch is useful for active work but can be purged.
 
 The time limit (`--time`, or the dispatcher job's own under `sbatch`) is the
 training job's; a limit that fits in `short`'s MaxTime (read from Slurm) goes
-there, anything longer to `long`. The other stages have their own: `prepare`
-twelve hours per shard, `shearnet` four, the merge two. Stage resource requests
+there, anything longer to `long`. The other stages have their own: `render`
+four hours per shard, `prepare` twelve, `shearnet` four, the merge two. Stage resource requests
 can be set in a JSON file passed as `--resources FILE` after the configuration,
 including `throttle`, a cap on an array's simultaneously running tasks. For
 example:
@@ -194,16 +199,17 @@ example:
 ```
 
 Defaults are starting points: training uses one GPU, eight CPUs and 128G.
-`prepare` uses 64 CPUs and 128G per shard (one ngmix worker per core, ~0.5 GB
-each; ngmix costs ~1 CPU-hour per 1000 observations, so UT4's 20 default shards
-are ~3 h each). `shearnet` uses one A100 (as on NERSC Perlmutter, for the timing
-comparison), 4 CPUs and 64G: it only reads stamps, a block ahead in a second
+`render` uses any GPU, 4 CPUs and 32G per shard. `prepare` uses 64 CPUs and 64G
+per shard (one metacal and ngmix worker per core, ~0.5 GB each; ~0.13
+CPU-hours per 1000 observations, so UT4's 20 default shards are ~25 min each).
+`shearnet` uses one A100 (as on NERSC Perlmutter, for the timing
+comparison), 4 CPUs and 32G: it only reads stamps, a block ahead in a second
 thread, and runs the network, so the GPU is busy throughout. Every ShearNet task
 compiles the same network; the generation's `.jax-cache/` lets later tasks load
 it instead. To time a finished run on other hardware without retraining or
 re-preparing, run its GPU stage again: `shearnet-pipeline resume CONFIG --rerun
 shearnet --gres shearnet=gpu:H100:1` (this needs the stamps, so
-`evaluation.keep_images: true`; otherwise `--rerun prepare` redoes both). The
+`evaluation.keep_images: true`; otherwise `--rerun render` redoes all three). The
 earlier results are moved to `*.replaced-<time>`, not deleted. The first
 shard's ShearNet task also times the network alone on
 `evaluation.benchmark.stamps` of its stamps already on the GPU (compiled, warmed

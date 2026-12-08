@@ -97,8 +97,9 @@ separately, keep the objects good in both signs (all flags 0, finite `Rpsf` and
 corrected shape is `g_noshear - Rbar_psf @ psf_g` for both signs. Average the
 corrected shapes and `Rgamma` over the stations (an object failed at one
 station is failed), then form the paired estimator `<(e+ - e-)/2> / <R>`.
-**Rendering.** Stamps are rendered in float64 on the CPUs of the prepare stage
-and cast to float32, once per observation; ngmix fits them and ShearNet measures
+**Rendering.** Stamps are rendered in float64 on the GPU of the render stage
+(the header's `BACKEND`) and cast to float32, once per observation; the prepare
+stage reads them back, ngmix fits them and ShearNet measures
 the same float32 stamps and the same metacal products. `STAMP` records a
 fingerprint of every image measured -- the original galaxy and PSF stamps and
 the galaxy and PSF image of each metacal product: `sum |x|` and the image's
@@ -134,7 +135,8 @@ error and counted in `TIMING.failures_raised`; the job never stops for one stamp
 The `TIMING` table
 also gives ShearNet's inference wall seconds and image count
 (`shearnet_inference_seconds`, `shearnet_images`), compilation kept separate
-(`shearnet_compile_seconds`), and rendering (`render_seconds`), each summed over
+(`shearnet_compile_seconds`), and rendering (`render.render_seconds`, on the
+`render.device_kind`), each summed over
 the committed work of every attempt. `BLOCKS` records coverage and the worker
 count.
 

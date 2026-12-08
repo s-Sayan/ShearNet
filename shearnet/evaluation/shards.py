@@ -22,6 +22,11 @@ def shard_rows(config, index):
     return np.arange(index * n // count, (index + 1) * n // count)
 
 
+def rendered_path(output, index):
+    """The rendered shard: its noisy galaxy and PSF stamps and their TRUTH rows."""
+    return Path(output) / "render" / f"shard-{index:04d}.h5"
+
+
 def tables_path(output, index):
     """The prepared shard: its TRUTH, STAMP and NGMIX rows."""
     return Path(output) / "prepare" / f"shard-{index:04d}.h5"
