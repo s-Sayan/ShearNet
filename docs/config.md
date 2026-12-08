@@ -117,6 +117,21 @@ paper campaign. Obsolete configuration layouts are rejected.
 | `response.gamma_target` | str: analytic / identity | `analytic` | analytic: the exact per-object derivative of the label. identity: I, an ensemble target. |
 | `response.batch` | int | `0` | Evaluate the response terms on the first N objects of each batch (0 = all). |
 | `response.report` | bool or null | null | Log the measured response matrices at every validation. null is on whenever a response weight is nonzero. |
+| `score.enabled` | bool | `False` | Train on RDSM score-projected g1/g2 labels (Lin, Li & Liu 2026) instead of the ellipticity. Needs generation inloop. |
+| `score.sigma` | float | `0.5` | Stage 1 DSM noise, in units of the pooled ellipticity scatter. |
+| `score.condition` | list[str] or null | null | Spin-0 truth columns the score conditions on (hlr, flux); null is the shape-only score. |
+| `score.form` | str: scalar / hadamard | `scalar` | scalar: s = e psi(|e|^2, m), SO(2) covariant. hadamard: two weights, the paper's network. |
+| `score.width` | int | `256` | Score network width. |
+| `score.depth` | int | `2` | Score encoder depth. |
+| `score.head_depth` | int | `2` | Residual blocks in the score head. |
+| `score.epochs` | int | `50` | Stage 1 epochs over the truth catalogue. |
+| `score.batch_size` | int | `8192` | Stage 1 batch size. |
+| `score.learning_rate` | float | `0.001` | Stage 1 peak learning rate. |
+| `score.weight_decay` | float | `1e-05` | Stage 1 AdamW weight decay. |
+| `score.warmup` | float | `0.2` | Fraction of Stage 1 steps blending from the Gaussian proxy into the DSM target. |
+| `score.holdout` | float | `0.1` | Fraction of the Stage 1 rows held out for its diagnostics. |
+| `score.normalize` | str: response / none | `response` | response: divide the label by its ensemble response, so <label> = g. none: the raw score. |
+| `score.seed` | int | `0` | Stage 1 initialisation and noise seed. |
 | `noise.min_sd` | float or null | null | In-loop depth augmentation: lower noise bound. |
 | `noise.max_sd` | float or null | null | In-loop depth augmentation: upper noise bound. |
 | `noise.condition` | bool | `False` | Express the inputs in units of the sampled noise. |

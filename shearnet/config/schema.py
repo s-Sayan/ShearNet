@@ -73,6 +73,10 @@ def _fraction(value):
     return None if 0.0 < value < 1.0 else "must be strictly between 0 and 1"
 
 
+def _unit_interval(value):
+    return None if 0.0 <= value <= 1.0 else "must satisfy 0 <= value <= 1"
+
+
 def _shear_range(value):
     return None if 0.0 <= value < 1.0 else "must satisfy 0 <= value < 1"
 
@@ -298,6 +302,43 @@ FIELDS: Dict[str, Field] = {
     "training.response.report": Field(
         "bool", None, "Log the measured response matrices at every validation. null "
         "is on whenever a response weight is nonzero.", nullable=True),
+    "training.score.enabled": Field(
+        "bool", False, "Train on RDSM score-projected g1/g2 labels (Lin, Li & Liu 2026) "
+        "instead of the ellipticity. Needs generation inloop."),
+    "training.score.sigma": Field(
+        "float", 0.5, "Stage 1 DSM noise, in units of the pooled ellipticity scatter.",
+        check=_positive),
+    "training.score.condition": Field(
+        "list[str]", None, "Spin-0 truth columns the score conditions on (hlr, flux); "
+        "null is the shape-only score.", nullable=True),
+    "training.score.form": Field(
+        "str", "scalar", "scalar: s = e psi(|e|^2, m), SO(2) covariant. hadamard: two "
+        "weights, the paper's network.", choices=("scalar", "hadamard")),
+    "training.score.width": Field(
+        "int", 256, "Score network width.", check=_positive),
+    "training.score.depth": Field(
+        "int", 2, "Score encoder depth.", check=_positive),
+    "training.score.head_depth": Field(
+        "int", 2, "Residual blocks in the score head.", check=_non_negative),
+    "training.score.epochs": Field(
+        "int", 50, "Stage 1 epochs over the truth catalogue.", check=_positive),
+    "training.score.batch_size": Field(
+        "int", 8192, "Stage 1 batch size.", check=_positive),
+    "training.score.learning_rate": Field(
+        "float", 1.0e-3, "Stage 1 peak learning rate.", check=_positive),
+    "training.score.weight_decay": Field(
+        "float", 1.0e-5, "Stage 1 AdamW weight decay.", check=_non_negative),
+    "training.score.warmup": Field(
+        "float", 0.2, "Fraction of Stage 1 steps blending from the Gaussian proxy "
+        "into the DSM target.", check=_unit_interval),
+    "training.score.holdout": Field(
+        "float", 0.1, "Fraction of the Stage 1 rows held out for its diagnostics.",
+        check=_fraction),
+    "training.score.normalize": Field(
+        "str", "response", "response: divide the label by its ensemble response, so "
+        "<label> = g. none: the raw score.", choices=("response", "none")),
+    "training.score.seed": Field(
+        "int", 0, "Stage 1 initialisation and noise seed."),
     "training.noise.min_sd": Field(
         "float", None, "In-loop depth augmentation: lower noise bound.",
         nullable=True, check=_non_negative),
@@ -626,6 +667,17 @@ def validate(flat: Mapping[str, Any]) -> None:
             and not flat["simulation.apply_psf_shear"]):
         problems.append("training.response.orbit_weight rotates the PSF, which is the "
                         "identity on a round ideal PSF; set it to 0 for psf.mode ideal")
+
+    if flat["training.score.enabled"]:
+        if not inloop:
+            problems.append("training.score differentiates the label through the truth "
+                            "parameters: set training.generation inloop")
+        if not {"g1", "g2"} <= set(keys):
+            problems.append("training.score replaces the g1/g2 labels; both must be "
+                            "among model.output_keys")
+        bad = set(flat["training.score.condition"] or ()) - {"hlr", "flux"}
+        if bad:
+            problems.append(f"training.score.condition {sorted(bad)} not in [flux, hlr]")
 
     low, high = flat["training.noise.min_sd"], flat["training.noise.max_sd"]
     if (low is None) != (high is None):

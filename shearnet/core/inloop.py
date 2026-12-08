@@ -71,13 +71,14 @@ from .dataset_jax import (
     make_render_one,
     sample_truth,
 )
-from .shear_algebra import compose_shear
+from .score import ellipticity_label_map as default_label_map
 
 logger = get_logger(__name__)
 
 __all__ = [
     "InLoopGenerator",
     "build_generator",
+    "default_label_map",
     "make_batch_render",
     "make_fused_train_step",
     "make_fused_eval_step",
@@ -95,6 +96,9 @@ __all__ = [
 #: adaptive moments on the rendered PSF and so are not available in-loop.
 INLOOP_LABEL_KEYS = ("g1", "g2", "hlr", "flux")
 
+#: The default ``label_map`` (re-exported here as ``default_label_map``) is
+#: :func:`shearnet.core.score.ellipticity_label_map`: the observed shape,
+#: intrinsic composed with applied shear.
 
 #: Response loss components, in the order they appear in the metrics vector.
 RESPONSE_TERMS = ("gamma", "psf", "shift", "complement", "orbit", "isotropy")
@@ -427,8 +431,18 @@ class InLoopGenerator:
             raise ValueError(f"{ids.shape[0]} objects cannot fill a batch of {self.batch_size}")
         return jnp.reshape(ids[: nsteps * self.batch_size], (nsteps, self.batch_size))
 
-    def labels(self, output_keys: Sequence[str]):
-        """Stacked label array for the requested keys, in truth order."""
+    def labels(self, output_keys: Sequence[str], label_map: Optional[Callable] = None,
+               chunk: int = 65536):
+        """Stacked label array for the requested keys, in truth order.
+
+        ``g1``/``g2`` are ``label_map(params)`` -- by default the *observed*
+        ellipticity, the intrinsic shape composed with the applied shear, which
+        is what the stamp shows and what ``gamma_target: analytic``
+        differentiates. (Reading ``params['g1']`` directly would label a
+        sheared stamp with its intrinsic shape.) A score target passes its own
+        map here; it is evaluated in chunks so a wide label network never holds
+        the whole truth table's activations at once.
+        """
         import jax.numpy as jnp
 
         bad = set(output_keys) - set(INLOOP_LABEL_KEYS)
@@ -439,7 +453,23 @@ class InLoopGenerator:
                 f"PSF, which is not available inside a jitted step. Use "
                 f"dataset.backend with up-front generation for those."
             )
-        return jnp.stack([self.params[k] for k in output_keys], axis=1)
+        shear = None
+        if "g1" in output_keys or "g2" in output_keys:
+            fn = label_map or default_label_map
+            shear = jnp.concatenate(
+                [
+                    fn({k: v[i : i + chunk] for k, v in self.params.items()})
+                    for i in range(0, self.n, chunk)
+                ],
+                axis=0,
+            )
+        columns = []
+        for k in output_keys:
+            if k in ("g1", "g2"):
+                columns.append(shear[:, 0 if k == "g1" else 1].astype(self.params[k].dtype))
+            else:
+                columns.append(self.params[k])
+        return jnp.stack(columns, axis=1)
 
 
 def normalize_state(state):
@@ -678,6 +708,7 @@ def make_fused_train_step(
     return_metrics: bool = False,
     noise_range=None,
     noise_condition: bool = False,
+    label_map: Optional[Callable] = None,
 ):
     """Build the jitted ``render -> noise -> forward -> loss -> grad`` step.
 
@@ -711,6 +742,11 @@ def make_fused_train_step(
         noise_condition: express the galaxy and PSF inputs in sampled-noise
             units. This conditions existing architectures on depth without
             changing their input signatures; it requires positive noise.
+        label_map: ``truth params -> (B, 2)`` shear label, the function
+            ``labels_all[:, shear_indices]`` was built from. ``gamma_target:
+            analytic`` differentiates it, so it must be the same map. ``None``
+            is the observed ellipticity (:func:`default_label_map`); a score
+            target passes :meth:`~shearnet.core.score.ScoreModel.label_map`.
 
     Returns:
         ``step(state, idx, noise_key, dropout_key) -> (state, loss)``, or
@@ -783,9 +819,11 @@ def make_fused_train_step(
     def gamma_target(p):
         """The ``(B, 2, 2)`` target for ``R^gamma``, in network-output units.
 
-        ``'analytic'`` differentiates the label itself: the observed shape is
+        ``'analytic'`` differentiates the label itself (``label_map``). For
+        the default ellipticity label the observed shape is
         ``(eps + gamma) / (1 + conj(gamma) eps)``, whose derivative is
-        ``1 - eps^2`` in complex form. Averaged over an isotropic shape
+        ``1 - eps^2`` in complex form; for a score label it is that, chained
+        through the score network. Averaged over an isotropic shape
         distribution ``<eps^2> = 0`` and this reduces to the identity, which is
         exactly why ``'identity'`` is defensible as an ensemble target and wrong
         as a per-object one.
@@ -797,11 +835,7 @@ def make_fused_train_step(
         if response.gamma_target == "identity":
             return jnp.broadcast_to(jnp.eye(2, dtype=net_dtype), (1, 2, 2)) * scale
 
-        def label_shear(q):
-            o1, o2 = compose_shear(q["g1"], q["g2"], q["base_g1"], q["base_g2"])
-            return jnp.stack([o1, o2], axis=-1)
-
-        _, label_jvp = jax.linearize(label_shear, p)
+        _, label_jvp = jax.linearize(label_map or default_label_map, p)
         target = jnp.stack(
             [label_jvp(_unit_tangent(p, "base_g1")), label_jvp(_unit_tangent(p, "base_g2"))],
             axis=-1,
@@ -1077,6 +1111,7 @@ def make_response_report(
     shear_indices=(0, 1),
     label_scale=None,
     noise_condition: bool = False,
+    label_map: Optional[Callable] = None,
 ):
     """Build a jitted ``(params, idx, noise_key) -> (report, per_object_cos)``.
 
@@ -1155,11 +1190,7 @@ def make_response_report(
         # report the RMS over both outputs.
         r_shift = jnp.sqrt(jnp.mean(matrix("dx", "dy") ** 2, axis=(0, 1)))
 
-        def label_shear(q):
-            a, b = compose_shear(q["g1"], q["g2"], q["base_g1"], q["base_g2"])
-            return jnp.stack([a, b], axis=-1)
-
-        _, label_jvp = jax.linearize(label_shear, p)
+        _, label_jvp = jax.linearize(label_map or default_label_map, p)
         target = (
             jnp.stack([label_jvp(unit("base_g1")), label_jvp(unit("base_g2"))], axis=-1).astype(
                 net_dtype

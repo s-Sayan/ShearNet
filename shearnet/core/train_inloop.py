@@ -126,6 +126,7 @@ def train_model_inloop(
     checkpoint_fn=None,
     history_fn=None,
     recovery=None,
+    label_map=None,
 ):
     """Train with stamps generated inside the jitted step.
 
@@ -153,6 +154,11 @@ def train_model_inloop(
             MSE cannot see a drifting ``R^gamma`` or a growing PSF leakage, so
             training with response terms and only watching the loss is flying
             blind. It costs one extra jitted call per eval.
+        label_map: ``truth params -> (B, 2)`` map the ``g1``/``g2`` labels are
+            built from, and that ``gamma_target: analytic`` differentiates.
+            ``None`` is the observed ellipticity; a score-projected target
+            (``training.score``) passes
+            :meth:`~shearnet.core.score.ScoreModel.label_map`.
         checkpoint_fn / history_fn: as for
             :func:`~shearnet.core.train.train_model`; the history record also
             carries the epoch means of the response terms when they are on.
@@ -170,7 +176,7 @@ def train_model_inloop(
     shear_indices = (
         tuple(output_keys.index(key) for key in ("g1", "g2")) if response.enabled else (0, 1)
     )
-    labels = gen.labels(output_keys)
+    labels = gen.labels(output_keys, label_map=label_map)
     if label_norm is not None:
         labels = (labels - jnp.asarray(label_norm["mean"])) / jnp.asarray(label_norm["std"])
     # The network predicts normalised labels, so every response target has to be
@@ -292,6 +298,7 @@ def train_model_inloop(
         return_metrics=response.enabled,
         noise_range=noise_range,
         noise_condition=noise_condition,
+        label_map=label_map,
     )
     # Validation runs at a single fixed depth even when training randomises it:
     # a validation loss drawn at a random depth every epoch is not comparable
@@ -361,6 +368,7 @@ def train_model_inloop(
             shear_indices=shear_indices,
             label_scale=label_scale,
             noise_condition=noise_condition,
+            label_map=label_map,
         )
 
     rng_key, val_noise_key = jax.random.split(rng_key)

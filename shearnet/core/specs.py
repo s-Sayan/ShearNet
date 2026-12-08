@@ -166,16 +166,17 @@ class DatasetSpec:
             return generate_dataset_jax(**self.as_kwargs())
         return generate_dataset(**self.as_kwargs())
 
-    def build_inloop_generator(self, batch_size: int):
-        """Sample the truth table and wrap it for in-loop rendering.
+    def sample_inloop_truth(self):
+        """``(truth, render_config)``: the in-loop truth table, without the PSF bank.
 
-        No stamps are produced here: only the per-object truth (a few tens of MB
-        for 500k objects) plus the device-resident PSFEx bank.
+        Exactly what :meth:`build_inloop_generator` wraps, so anything that only
+        needs the per-object truth (a score target's Stage 1, say) sees the same
+        population the network trains on.
         """
         if self.generation != "inloop":
             raise ValueError("build_inloop_generator() requires dataset.generation: inloop")
         from .dataset_jax import JaxRenderConfig
-        from .inloop import InLoopGenerator, sample_truth
+        from .inloop import sample_truth
 
         cfg = JaxRenderConfig(
             npix=self.npix,
@@ -200,6 +201,17 @@ class DatasetSpec:
             cosmos_cat_fname=self.cosmos_cat_fname,
             add_noise=False,  # noise is drawn inside the step
         )
+        return truth, cfg
+
+    def build_inloop_generator(self, batch_size: int):
+        """Sample the truth table and wrap it for in-loop rendering.
+
+        No stamps are produced here: only the per-object truth (a few tens of MB
+        for 500k objects) plus the device-resident PSFEx bank.
+        """
+        from .inloop import InLoopGenerator
+
+        truth, cfg = self.sample_inloop_truth()
         return InLoopGenerator(truth, cfg, batch_size)
 
 

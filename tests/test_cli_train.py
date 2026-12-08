@@ -132,3 +132,31 @@ training:
     assert main(["--config", str(path), "--run", str(run.root)]) == 0
     history = np.load(run.history_npz)
     assert {"response_supervised", "response_gamma", "response_shift"} <= set(history.files)
+
+
+@pytest.mark.slow
+def test_an_inloop_run_can_train_on_score_projected_labels(tmp_path):
+    """training.score: Stage 1 is fit, saved beside the model, and Stage 2 trains."""
+    pytest.importorskip("jax_galsim")
+    from shearnet.core.score import load_score_model
+
+    path = tmp_path / "score.yaml"
+    path.write_text("""\
+schema_version: 1
+run_options: {run_name: score}
+simulation: {backend: jax-galsim, noise_sigma: 0.01, stamp_size: 21, jax_fft_size: 64,
+             jax_batch_size: 8}
+model: {type: cnn, output_keys: [g1, g2, hlr]}
+training:
+  generation: inloop
+  nobj: 48
+  epochs: 2
+  batch_size: 8
+  response: {gamma_weight: 0.01}
+  score: {enabled: true, epochs: 2, batch_size: 16, width: 16, condition: [hlr]}
+""")
+    run = RunDir(tmp_path / "run")
+    assert main(["--config", str(path), "--run", str(run.root)]) == 0
+    model = load_score_model(run.root / "score")
+    assert model.target.condition == ("hlr",)
+    assert {"sigma_e", "sigma_score", "neff_gain"} <= set(model.diagnostics)

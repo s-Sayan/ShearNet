@@ -291,6 +291,7 @@ def _train_inloop(config, run, rng_key, history, checkpoint, recovery):
         make_batch_render,
         noise_schedule_from_config,
     )
+    from ..core.score import ScoreTarget, fit_score_target
     from ..core.train_inloop import train_model_inloop
 
     spec = DatasetSpec.from_config(config)
@@ -311,7 +312,20 @@ def _train_inloop(config, run, rng_key, history, checkpoint, recovery):
 
     val_split = config.get("training.val_split")
     split_idx = int(gen.n * (1 - val_split))
-    raw_labels = np.asarray(gen.labels(output_keys))
+
+    # training.score: Stage 1 of RDSM (Lin, Li & Liu 2026). The score network is
+    # fit on the training portion's truth only, so validation objects never
+    # inform their own labels, and saved beside the model so the labels the
+    # network was trained on can be reproduced.
+    score = ScoreTarget.from_config(config.get("training.score"))
+    label_map = None
+    if score.enabled:
+        logger.info("training.score: fitting the Stage 1 RDSM score on %d truth rows", split_idx)
+        score_model = fit_score_target(gen.params, np.arange(split_idx), score)
+        saved = score_model.save(run.root / "score")
+        logger.info("training.score: g1/g2 labels are score-projected; model in %s", saved)
+        label_map = score_model.label_map
+    raw_labels = np.asarray(gen.labels(output_keys, label_map=label_map))
     if config.get("training.normalize_labels"):
         norm_params = fit_normalizer(raw_labels[:split_idx])
     else:
@@ -382,6 +396,7 @@ def _train_inloop(config, run, rng_key, history, checkpoint, recovery):
         checkpoint_fn=checkpoint,
         history_fn=history,
         recovery=recovery,
+        label_map=label_map,
     )
     return state
 
