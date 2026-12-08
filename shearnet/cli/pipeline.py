@@ -1,23 +1,31 @@
 """Submit, inspect, and resume the training/evaluation job graph.
 
-    shearnet-pipeline submit CONFIG [--time 4-00:00:00]   # from the login node
+    shearnet-pipeline submit CONFIG [--time 4-00:00:00] [--training DIR]   # login node
     shearnet-pipeline status CONFIG
-    shearnet-pipeline resume CONFIG [--memory ngmix=48G] [--cpus STAGE=N] [--time STAGE=T]
+    shearnet-pipeline resume CONFIG [--memory prepare=256G] [--cpus STAGE=N] [--time STAGE=T]
                                     [--gres STAGE=G] [--rerun STAGE]
 
 ``status`` and ``resume`` take the config you submitted (or its run directory,
 or one generation directory) and use its newest generation. ``status`` says what
 each stage is doing, why a stage stopped, and the command that continues it.
-``resume`` keeps everything already done and resubmits the rest, with any
-resources changed on the command line. ``--rerun shearnet``/``ngmix`` runs a
-finished evaluation again (with the merge that joins it) on the trained model,
-setting its earlier results aside, e.g. to time it on different hardware.
+``resume`` keeps everything already done and resubmits the rest -- for an array
+stage only its unfinished shards -- with any resources changed on the command
+line. ``--rerun`` runs a finished stage again, setting its results aside.
 
 ``submit`` makes a new ``generation-*`` directory under the config's
-``run_options.outdir`` and submits four jobs: training (GPU), ShearNet
-evaluation (GPU, after training), ngmix evaluation (CPUs, right away) and the
-merge (after both evaluations). ``--time`` is the limit of the training and
-ShearNet jobs; the ngmix job (two days) and the merge (two hours) have their own.
+``run_options.outdir`` and submits four jobs (see
+:mod:`shearnet.evaluation.service` for what the evaluation stages do):
+
+* ``train``     GPU; or, with ``--training DIR``, a completed training of the
+                same configuration is copied in and nothing is trained;
+* ``prepare``   a CPU array, one task per shard, right away;
+* ``shearnet``  a GPU array, task *i* starting when training is done and shard
+                *i* is prepared (``aftercorr``);
+* ``merge``     the catalog, after both arrays.
+
+Every job reads its data from files the stage before it wrote, so a GPU job
+never waits for CPU work. ``--time`` is the limit of the training job; the other
+stages have their own.
 """
 import argparse
 import json
@@ -35,34 +43,33 @@ from ..artifacts.runs import RunDir, write_json
 from ..config import Config
 from ..evaluation.identity import file_digest
 
-STAGES = ("train", "shearnet", "ngmix", "merge")
-DEPENDENCIES = {"train": (), "ngmix": (), "shearnet": ("train",),
-                "merge": ("shearnet", "ngmix")}
+STAGES = ("train", "prepare", "shearnet", "merge")
+#: Stages submitted as Slurm arrays, one task per shard.
+ARRAYS = ("prepare", "shearnet")
+#: ``{stage: {dependency: kind}}``: ``afterok`` waits for the whole job,
+#: ``aftercorr`` for the array task with the same index.
+DEPENDENCIES = {"train": {}, "prepare": {},
+                "shearnet": {"train": "afterok", "prepare": "aftercorr"},
+                "merge": {"prepare": "afterok", "shearnet": "afterok"}}
 #: Per-stage requests; override any of them with ``--resources FILE`` (JSON).
-#: The ShearNet stage renders and predicts on the GPU, but ngmix's metacal image
-#: generation (~90 ms per observation) still runs on its CPUs, so the CPU count
-#: is what sets that job's length. Every worker process holds ~0.5 GB (it imports
-#: ShearNet, so JAX and Flax come with it), and the ngmix job's main process
-#: renders on the CPU, so 18 workers do not fit in 16G: the first pilot was
-#: OOM-killed there. The merge reads two full catalogs and writes a third (~9 GB
-#: at 4M observations); 16G was OOM-killed on all four unit tests.
 #:
-#: The two evaluation jobs are timed, so they are sized like the NERSC Perlmutter
-#: nodes ngmix is normally run on: the ngmix job is one CPU node (128 cores,
-#: 512 GB), the ShearNet job one GPU node's share per GPU (one A100, 16 cores,
-#: 64 GB). The workers follow the allocation, so nothing else changes with it.
-#: The memory is 480G because Turing's "512 GB" nodes offer 512000 MB, less
-#: than --mem=512G; ngmix needs ~0.5 GB per worker. The ngmix job takes ~31 h
-#: on 128 cores (UT4, 4M observations: its main process renders every stamp on
-#: the CPU), more than short's one day, so it has its own two-day limit (long).
+#: ``prepare`` renders on its CPUs and runs one ngmix worker per core, ~0.5 GB
+#: each (a worker imports ShearNet, so JAX and Flax come with it). ngmix costs
+#: ~1 CPU-hour per 1000 observations (UT4: 4M observations, ~4000 CPU-hours), so
+#: 20 shards on 64 cores are ~3 h each. ``shearnet`` only reads stamps and runs
+#: the network: one A100 (as on NERSC Perlmutter, for the timing comparison)
+#: and a few cores to read the next block while the GPU works. The merge reads
+#: one shard at a time into a memory-mapped catalog.
 DEFAULT_RESOURCES = {
     "train": {"cpus": 8, "memory": "128G", "gres": "gpu:1"},
-    "shearnet": {"cpus": 16, "memory": "64G", "gres": "gpu:A100:1"},
-    "ngmix": {"cpus": 128, "memory": "480G", "time": "2-00:00:00"},
-    "merge": {"cpus": 1, "memory": "96G", "time": "02:00:00"},
+    "prepare": {"cpus": 64, "memory": "128G", "time": "12:00:00"},
+    "shearnet": {"cpus": 4, "memory": "64G", "gres": "gpu:A100:1", "time": "04:00:00"},
+    "merge": {"cpus": 1, "memory": "32G", "time": "02:00:00"},
 }
+#: Resource settings a stage accepts; ``throttle`` caps an array's running tasks.
+SETTINGS = {"cpus", "memory", "gres", "time", "partition", "throttle"}
 
-#: Compute-stage time limit when none is given and this is not a Slurm job.
+#: Training's time limit when none is given and this is not a Slurm job.
 DEFAULT_TIME = "4-00:00:00"
 
 
@@ -114,19 +121,47 @@ def validate_resources(resources, ceiling):
         if maximum is not None and seconds(limit) > maximum:
             raise ValueError(f"{stage}: {limit} exceeds {resource['partition']}'s "
                              f"MaxTime of {maximum // 3600} h")
-        if stage in ("ngmix", "merge") and resource.get("gres"):
+        if stage in ("prepare", "merge") and resource.get("gres"):
             raise ValueError(f"{stage} must not request a GPU")
+        if "throttle" in resource and (stage not in ARRAYS or int(resource["throttle"]) < 1):
+            raise ValueError(f"{stage}: throttle is a positive cap on an array's tasks")
+
+
+def shards(root):
+    """The shard count of a generation's evaluation."""
+    from ..evaluation.shards import shard_count
+    return shard_count(Config.from_file(root / "config.yaml"))
+
+
+def missing(root, stage):
+    """Shard indices of an array stage without their finished file."""
+    from ..evaluation.shards import predictions_path, tables_path
+    path = tables_path if stage == "prepare" else predictions_path
+    return [i for i in range(shards(root)) if not path(root, i).exists()]
 
 
 def completed(root, stage):
     if stage == "merge":
         return (root / "merged.fits").is_file() and (root / "merge.completed").is_file()
-    directory = root / ("training" if stage == "train" else stage)
-    status = directory / "status.json"
+    if stage in ARRAYS:
+        return not missing(root, stage)
+    status = root / "training" / "status.json"
     return status.exists() and json.loads(status.read_text()).get("state") == "completed"
 
 
-def submit(config_path, base=None, resources_file=None, overwrite=False, time_limit=None):
+def adopt_training(config, source, target):
+    """Copy a completed training of this configuration into ``target``."""
+    run = RunDir(source)
+    run.require_completed()
+    trained = Config.from_file(run.config_resolved)
+    for section in ("model", "training", "simulation"):
+        if trained.get(section) != config.get(section):
+            raise ValueError(f"{source}: its {section} differs from this configuration")
+    shutil.copytree(run.root, target)
+
+
+def submit(config_path, base=None, resources_file=None, overwrite=False, time_limit=None,
+           training=None):
     from .train import check_inputs
 
     ceiling = job_limit(time_limit)  # a bad limit fails before anything is created
@@ -153,6 +188,8 @@ def submit(config_path, base=None, resources_file=None, overwrite=False, time_li
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         config = config.with_overrides({"run_options": {"outdir": str(root / "training"),
                                                        "ncores": None}})
+        if training:
+            adopt_training(config, Path(training).resolve(), root / "training")
         config.save(root / "config.yaml")
         resources = {name: dict(values) for name, values in DEFAULT_RESOURCES.items()}
         if resources_file:
@@ -160,14 +197,15 @@ def submit(config_path, base=None, resources_file=None, overwrite=False, time_li
             if set(custom) - set(STAGES):
                 raise ValueError("unknown stage in resource file")
             for name, values in custom.items():
-                if set(values) - {"cpus", "memory", "gres", "time", "partition"}:
+                if set(values) - SETTINGS:
                     raise ValueError(f"unknown resource setting for {name}")
                 resources[name].update(values)
         validate_resources(resources, ceiling)
         manifest = {"id": root.name, "resources": resources, "jobs": {}, "attempts": {},
                     "config_sha256": file_digest(root / "config.yaml"),
                     "account": os.environ.get("SLURM_JOB_ACCOUNT"),
-                    "qos": os.environ.get("SLURM_JOB_QOS")}
+                    "qos": os.environ.get("SLURM_JOB_QOS"),
+                    "training": str(Path(training).resolve()) if training else None}
         write_json(root / "pipeline.json", manifest)
         (root / "logs").mkdir()
         resume(root)
@@ -184,8 +222,10 @@ def write_stage_script(root):
         "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
         "NUMEXPR_NUM_THREADS=1\n"
         "export JAX_ENABLE_X64=1 MPLBACKEND=Agg\nunset JAX_PLATFORMS\n"
-        'if [[ "$1" == ngmix || "$1" == merge ]]; then\n'
+        'if [[ "$1" == prepare || "$1" == merge ]]; then\n'
         '    export JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES=""\nfi\n'
+        # every ShearNet task compiles the same network: later ones load it
+        f"export JAX_COMPILATION_CACHE_DIR={shlex.quote(str(root / '.jax-cache'))}\n"
         # Slurm starts a job where it was submitted -- usually the repository,
         # whose shearnet/ would shadow the frozen copy on `python -m`'s path
         f"cd {shlex.quote(str(root))}\n"
@@ -223,20 +263,28 @@ def change_resources(manifest, root, changes):
         validate_resources({stage: resource}, resource["time"])
 
 
-#: Stages that can be run again on their own: the evaluations (each with the
-#: merge that joins them) and the merge. Training is never redone in place.
-RERUNNABLE = ("shearnet", "ngmix", "merge")
+#: Stages that can be run again on their own. Training is never redone in
+#: place; redoing a stage redoes the stages that read its files.
+RERUNNABLE = ("prepare", "shearnet", "merge")
+DOWNSTREAM = {"prepare": ("shearnet", "merge"), "shearnet": ("merge",), "merge": ()}
 
 
 def set_aside(root, stages):
-    """Move the saved results of ``stages`` to ``*.replaced-<UTC time>`` so the
-    next submission runs them from the start; nothing is deleted. Redoing an
-    evaluation redoes the merge too, since the old merged catalog contains it."""
+    """Move the saved results of ``stages`` (and of the stages that read them)
+    to ``*.replaced-<UTC time>`` so the next submission runs them from the
+    start; nothing is deleted."""
     stages = set(stages)
     if stages - set(RERUNNABLE):
         raise ValueError(f"only {', '.join(RERUNNABLE)} can be rerun")
-    if stages & {"shearnet", "ngmix"}:
-        stages.add("merge")
+    for stage in list(stages):
+        stages.update(DOWNSTREAM[stage])
+    if "shearnet" in stages and "prepare" not in stages:
+        from ..evaluation.shards import images_path
+        gone = [i for i in range(shards(root)) if not images_path(root, i).exists()]
+        if gone:
+            raise ValueError(f"the stamps of {len(gone)} shards were deleted after ShearNet "
+                             "measured them (evaluation.keep_images is off): rerun prepare "
+                             "too")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for stage in sorted(stages):
         if stage == "merge":
@@ -245,9 +293,40 @@ def set_aside(root, stages):
                 if (root / name).exists():
                     kept.mkdir(exist_ok=True)
                     (root / name).rename(kept / name)
+        elif stage == "prepare":
+            kept = root / f"prepare.replaced-{stamp}"
+            kept.mkdir()
+            for path in (root / "prepare").glob("shard-*.h5"):
+                path.rename(kept / path.name)
         elif (root / stage).exists():
             (root / stage).rename(root / f"{stage}.replaced-{stamp}")
     return stages
+
+
+def _queued(manifest, stage):
+    """``(job, [(task, state), ...])`` of a stage's queued jobs, or ``(None, [])``.
+
+    An array shows as one line per running task plus one for its pending ones,
+    all with the same job ID before the ``_``.
+    """
+    queued = command(["squeue", "--noheader", "--name", f"{manifest['id']}-{stage}",
+                      "--format", "%i %T"])
+    lines = [line.split() for line in queued.splitlines() if line.strip()]
+    jobs = {line[0].split("_")[0] for line in lines}
+    if len(jobs) > 1:
+        raise RuntimeError(f"multiple active jobs for {stage}: {sorted(jobs)}")
+    return (jobs.pop() if jobs else None), [(line[0], line[1]) for line in lines]
+
+
+def _indices(numbers):
+    """``[0, 1, 2, 5]`` as Slurm's ``0-2,5``."""
+    numbers, runs = sorted(numbers), []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
 def resume(root, changes=None, rerun=()):
@@ -257,7 +336,9 @@ def resume(root, changes=None, rerun=()):
         if file_digest(root / "config.yaml") != manifest["config_sha256"]:
             raise ValueError("pipeline configuration changed")
         if rerun:
-            redo = set(rerun) | ({"merge"} if set(rerun) & {"shearnet", "ngmix"} else set())
+            redo = set(rerun)
+            for stage in rerun:
+                redo.update(DOWNSTREAM[stage])
             for stage in redo:
                 if _live_state(manifest, stage):
                     raise RuntimeError(f"{stage} is queued or running "
@@ -279,13 +360,8 @@ def resume(root, changes=None, rerun=()):
             if completed(root, stage):
                 continue
             previous = manifest["jobs"].get(stage)
-            active = command(["squeue", "--noheader", "--name", f"{manifest['id']}-{stage}",
-                              "--format", "%i %T"])
-            live = [line.split() for line in active.splitlines() if line.strip()]
-            if len(live) > 1:
-                raise RuntimeError(f"multiple active jobs for {stage}: {live}")
-            if live:
-                job, state = live[0]
+            job, tasks = _queued(manifest, stage)
+            if job:
                 if not any(dep in changed for dep in DEPENDENCIES[stage]):
                     if previous != job:
                         changed.add(stage)
@@ -293,15 +369,21 @@ def resume(root, changes=None, rerun=()):
                     write_json(root / "pipeline.json", manifest)
                     # Submission is held until the whole graph is recorded below.
                     continue
-                if state != "PENDING":
+                if any(state != "PENDING" for _, state in tasks):
                     raise RuntimeError(f"cannot replace dependency of active {stage} job {job}")
                 command(["scancel", job])
             r = manifest["resources"][stage]
+            log = f"{stage}-%A_%a.out" if stage in ARRAYS else f"{stage}-%j.out"
             args = ["sbatch", "--parsable", "--hold", "--nodes=1", "--ntasks=1",
                     f"--job-name={manifest['id']}-{stage}", f"--partition={r['partition']}",
                     f"--cpus-per-task={r['cpus']}", f"--mem={r['memory']}", f"--time={r['time']}",
                     "--signal=B:USR1@300", "--open-mode=append",
-                    f"--output={root}/logs/{stage}-%j.out"]
+                    f"--output={root}/logs/{log}"]
+            if stage in ARRAYS:
+                spec = _indices(missing(root, stage))
+                if r.get("throttle"):
+                    spec += f"%{int(r['throttle'])}"
+                args.append(f"--array={spec}")
             if r.get("gres"):
                 args.append(f"--gres={r['gres']}")
             else:
@@ -309,9 +391,10 @@ def resume(root, changes=None, rerun=()):
             for key in ("account", "qos"):
                 if manifest.get(key):
                     args.append(f"--{key}={manifest[key]}")
-            deps = [manifest["jobs"][d] for d in DEPENDENCIES[stage] if not completed(root, d)]
+            deps = [f"{kind}:{manifest['jobs'][d]}" for d, kind in DEPENDENCIES[stage].items()
+                    if not completed(root, d)]
             if deps:
-                args.append("--dependency=afterok:" + ":".join(deps))
+                args.append("--dependency=" + ",".join(deps))
             job = command(args + [str(root / "stage.sh"), stage], env=env).split(";")[0]
             if not job.isdigit():
                 raise RuntimeError(f"unexpected sbatch job ID: {job}")
@@ -324,7 +407,7 @@ def resume(root, changes=None, rerun=()):
         for stage, job in manifest["jobs"].items():
             info = command(["squeue", "--noheader", "--name", f"{manifest['id']}-{stage}",
                             "--format", "%r"])
-            if info.strip() == "JobHeldUser":
+            if "JobHeldUser" in info.split():
                 command(["scontrol", "release", job])
         print(f"Pipeline: {root}")
         for stage in STAGES:
@@ -349,6 +432,15 @@ def _doubled(memory):
     return f"{2 * number}{unit}"
 
 
+def _final_states(job):
+    """The final Slurm state of each task of ``job`` (one entry for a plain job)."""
+    # sacct cuts columns at 10 characters ("OUT_OF_ME+") unless told not to
+    lines = command(["sacct", "--noheader", "-X", "--jobs", job,
+                     "--format", "JobID%30,State%40"]).splitlines()
+    states = [line.split()[1] for line in lines if len(line.split()) >= 2]
+    return states or ["UNKNOWN"]
+
+
 def status(target):
     """Each stage's state, why it stopped, and the command that continues it."""
     root = find_generation(target)
@@ -358,25 +450,28 @@ def status(target):
     for stage in STAGES:
         job = manifest["jobs"].get(stage)
         resource = manifest["resources"][stage]
-        line = "completed" if completed(root, stage) else _live_state(manifest, stage)
-        if line is None:
-            # sacct cuts columns at 10 characters ("OUT_OF_ME+") unless told not to
-            final = command(["sacct", "--noheader", "-X", "--jobs", job,
-                             "--format", "State%40"]).split()
-            state = final[0] if final else "UNKNOWN"
-            why = ADVICE.get(state, "stopped ({state})").format(state=state, **resource)
-            line = f"stopped: job {job} {why}"
-            record = root / ("training" if stage == "train" else stage) / "status.json"
-            error = json.loads(record.read_text()).get("error") if record.is_file() else None
-            if error:
-                line += f" ({error})"
-            stopped = True
-            if state == "OUT_OF_MEMORY":
-                flags.append(f"--memory {stage}={_doubled(resource['memory'])}")
-        progress = root / stage / "progress.json"
-        if progress.is_file() and not completed(root, stage):
-            saved = json.loads(progress.read_text())
-            line += f"; {saved['completed']}/{saved['total']} observations saved"
+        if completed(root, stage):
+            line = "completed"
+            if stage == "train" and manifest.get("training"):
+                line += f" (copied from {manifest['training']})"
+        else:
+            line = _live_state(manifest, stage)
+            if line is None:
+                states = [s for s in _final_states(job) if s != "COMPLETED"] or ["COMPLETED"]
+                why = "; ".join(sorted({ADVICE.get(s, "stopped ({state})").format(
+                    state=s, **resource) for s in states}))
+                line = f"stopped: job {job} {why}"
+                record = root / "training" / "status.json"
+                error = (json.loads(record.read_text()).get("error")
+                         if stage == "train" and record.is_file() else None)
+                if error:
+                    line += f" ({error})"
+                stopped = True
+                if "OUT_OF_MEMORY" in states:
+                    flags.append(f"--memory {stage}={_doubled(resource['memory'])}")
+        if stage in ARRAYS and line != "completed":
+            count = shards(root)
+            line += f"; {count - len(missing(root, stage))}/{count} shards done"
         print(f"  {stage:9s}{line}")
         print(f"  {'':9s}{resource['cpus']} CPUs, {resource['memory']}, {resource['time']}"
               f"{', ' + resource['gres'] if resource.get('gres') else ''}; "
@@ -388,17 +483,25 @@ def status(target):
 
 
 def _live_state(manifest, stage):
-    """``'running (job N)'`` / ``'pending (job N, reason)'``, or None if not queued."""
-    queued = command(["squeue", "--noheader", "--name", f"{manifest['id']}-{stage}",
-                      "--format", "%i %T %r"]).split()
-    if not queued:
+    """``'running (job N)'`` / ``'pending (job N, reason)'``, or None if not queued;
+    for an array, how many of its tasks run and wait."""
+    job, tasks = _queued(manifest, stage)
+    if job is None:
         return None
-    job, state, reason = (queued + ["", "", ""])[:3]
+    if stage in ARRAYS:
+        running = sum(state == "RUNNING" for _, state in tasks)
+        return f"array job {job}: {running} running" + (
+            ", more pending" if any(state == "PENDING" for _, state in tasks) else "")
+    reason = command(["squeue", "--noheader", "--name", f"{manifest['id']}-{stage}",
+                      "--format", "%r"]).strip()
+    state = tasks[0][1]
     detail = f", {reason}" if reason and reason != "None" else ""
     return f"{state.lower()} (job {job}{detail})"
 
 
 def stage(root, name):
+    from ..artifacts.recovery import StopRequest
+
     root = Path(root).resolve()
     manifest = json.loads((root / "pipeline.json").read_text())
     if file_digest(root / "config.yaml") != manifest["config_sha256"]:
@@ -409,16 +512,19 @@ def stage(root, name):
         if not any(device.platform == "gpu" for device in jax.devices()):
             raise RuntimeError("this stage requested a GPU, but JAX cannot use one; check the "
                                "CUDA installation")
+    from ..evaluation import service
     if name == "train":
         from ..training.service import train
         train(config, RunDir(root / "training"), resume=True)
-    elif name in ("shearnet", "ngmix"):
-        from ..evaluation.service import evaluate
-        evaluate(config, root / name, estimator=name, resume=True,
-                 run=RunDir(root / "training") if name == "shearnet" else None)
+    elif name in ARRAYS:
+        index = int(os.environ["SLURM_ARRAY_TASK_ID"])
+        with StopRequest() as stop:
+            if name == "prepare":
+                service.prepare(config, root, index, stop=stop)
+            else:
+                service.predict(config, root, index, RunDir(root / "training"), stop=stop)
     else:
-        from ..io.merge import merge
-        merge(root / "shearnet/shearnet.fits", root / "ngmix/ngmix.fits", root / "merged.fits")
+        service.assemble(config, root, RunDir(root / "training"))
         from ..artifacts.runs import atomic_write
         atomic_write(root / "merge.completed", b"complete\n")
 
@@ -436,28 +542,32 @@ def _parse_changes(parser, args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("submit")
     p.add_argument("config")
     p.add_argument("directory", nargs="?")
     p.add_argument("--resources")
     p.add_argument("--overwrite", action="store_true")
-    p.add_argument("--time", help="time limit of the training and ShearNet jobs (default: "
-                   f"this Slurm job's own limit, or {DEFAULT_TIME} outside Slurm); ngmix and "
-                   "the merge have their own")
+    p.add_argument("--time", help="time limit of the training job (default: this Slurm "
+                   f"job's own limit, or {DEFAULT_TIME} outside Slurm); the other stages "
+                   "have their own")
+    p.add_argument("--training", help="a completed training directory of this same "
+                   "configuration (e.g. another generation's training/) to evaluate "
+                   "instead of training again")
     where = "the submitted config, its run directory, or a generation directory"
     p = sub.add_parser("status", help="what each stage is doing")
     p.add_argument("target", help=where)
     p = sub.add_parser("resume", help="resubmit what is unfinished, keeping what is saved")
     p.add_argument("target", help=where)
-    for setting, example in (("memory", "ngmix=48G"), ("cpus", "shearnet=8"),
-                             ("time", "ngmix=2-00:00:00"), ("gres", "shearnet=gpu:A100:1")):
+    for setting, example in (("memory", "prepare=256G"), ("cpus", "prepare=32"),
+                             ("time", "prepare=1-00:00:00"), ("gres", "shearnet=gpu:A100:1")):
         p.add_argument(f"--{setting}", action="append", default=[], metavar="STAGE=VALUE",
                        help=f"change a stage's {setting} before resubmitting, e.g. {example}")
     p.add_argument("--rerun", action="append", default=[], choices=RERUNNABLE,
-                   help="run a finished stage again, setting its results aside (an "
-                        "evaluation brings its merge with it); training is kept")
+                   help="run a finished stage again, setting its results aside (with the "
+                        "stages that read them); training is kept")
     p = sub.add_parser("stage", help=argparse.SUPPRESS)
     p.add_argument("directory")
     p.add_argument("stage", choices=STAGES)
@@ -471,7 +581,7 @@ def main(argv=None):
             if os.environ.get("SHEARNET_EVAL_ARGS"):
                 parser.error("set evaluation options in the configuration")
             submit(args.config, args.directory, args.resources,
-                   args.overwrite or "--overwrite" in flags, args.time)
+                   args.overwrite or "--overwrite" in flags, args.time, args.training)
         elif args.action == "resume":
             resume(args.target, _parse_changes(parser, args), args.rerun)
         elif args.action == "stage":

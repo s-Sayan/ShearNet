@@ -6,7 +6,7 @@ same file:
 
 ```bash
 shearnet-train --config my.yaml --run runs/my     # trains; saves the resolved config in the run
-shearnet-eval --config my.yaml --run runs/my --estimator shearnet --output results/shearnet
+shearnet-eval --config my.yaml --run runs/my --output results/my   # -> merged.fits
 ```
 
 Rules:
@@ -129,12 +129,14 @@ paper campaign. Obsolete configuration layouts are rejected.
 | `nobj` | int | `1000` | Objects per scene and ring station. |
 | `estimators` | list[str] | `['shearnet', 'ngmix']` | What is measured on every stamp. |
 | `batch_size` | int | `4096` | Stamps per ShearNet forward pass. |
+| `shards` | int | `20` | The catalog rows are split into this many contiguous shards, each prepared by one CPU task (render, metacal, ngmix) and measured by one GPU task (ShearNet), in the pipeline a Slurm array element each. Never more than nobj. |
+| `keep_images` | bool | `False` | Keep each shard's stamps (original and metacal galaxy and PSF images, ~22 GB per 200k observations) after ShearNet has measured them. Without them, measuring a shard with ShearNet again means preparing it again. |
 | `scenes` | scenes | `zero, +/-0.01 on g1, +/-0.01 on g2` | Applied reduced shears to render, each {name, g1, g2}. Every scene is rendered from the same galaxies, offsets, PSFs and noise, so any two are pair-matched. |
 | `rotations_deg` | list[float] | `[0.0]` | Ring stations: every scene is re-rendered with the intrinsic galaxy shape rotated by each of these angles. The PSF is not rotated. {0, 90} cancels the intrinsic shape; {0, 45, 90, 135} also the O(eps^2 g) term. [deg] |
 | `metacal.psf` | str: dilate | `dilate` | Metacal reconvolution PSF. Only dilate has the *_psf products. |
 | `metacal.step` | float | `0.01` | One-sided metacal shear step (ngmix 'step', SuperBIT 'mcal_shear'). The +/- products are 2*step apart. |
 | `metacal.shearnet` | bool | `True` | Also run ShearNet on the nine metacal images ngmix fits. |
-| `benchmark.stamps` | int | `32768` | After the ShearNet evaluation, this many of its stamp pairs are kept on the GPU and the network is timed on them alone: compiled and warmed up first, every pass waited for, no copying between host and device. 0 skips it. |
+| `benchmark.stamps` | int | `32768` | In the first shard's ShearNet task, this many of its stamp pairs are kept on the GPU and the network is timed on them alone: compiled and warmed up first, every pass waited for, no copying between host and device. 0 skips it. |
 | `benchmark.batch_sizes` | list[int] | `[256, 1024, 4096, 16384]` | Batch sizes the benchmark times; the fastest per stamp is reported. A size the device cannot hold is skipped. |
 | `ngmix.gal_model` | str | `gauss` | ngmix galaxy model. |
 | `ngmix.psf_model` | str | `gauss` | ngmix PSF model: gauss (one Gaussian), emN (EM mixture of N Gaussians) or coellipN. LITB III fits em5; with one Gaussian the SuperBIT PSFEx profiles are not represented and the R^PSF correction overcorrects. |

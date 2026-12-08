@@ -1,4 +1,4 @@
-"""Split evaluation, identical observations, and recovery after interruption."""
+"""Staged evaluation: shards, identical measurements, and recovery after interruption."""
 import json
 import numpy as np
 import pytest
@@ -7,12 +7,13 @@ from shearnet.config import Config
 from shearnet.artifacts import RunDir
 from shearnet.artifacts.recovery import Interrupted
 from shearnet.training.service import train
+from shearnet.evaluation import service
 from shearnet.evaluation.service import evaluate
+from shearnet.evaluation.shards import images_path, predictions_path, tables_path
 from shearnet.evaluation.rendering import EvaluationRenderer
 from shearnet.io.catalog_schema import METACAL_TYPES
 from shearnet.evaluation.workers import perform
-from shearnet.evaluation.identity import digest
-from shearnet.io.merge import merge
+from shearnet.evaluation.identity import digest, fingerprint
 
 TINY = {
     "schema_version": 1, "run_options": {"run_name": "tiny", "ncores": 1},
@@ -20,7 +21,7 @@ TINY = {
                    "jax_fft_size": 64, "jax_batch_size": 2},
     "model": {"type": "mlp", "output_keys": ["g1", "g2"]},
     "training": {"nobj": 40, "epochs": 2, "batch_size": 8},
-    "evaluation": {"seed": 7, "nobj": 2, "batch_size": 8,
+    "evaluation": {"seed": 7, "nobj": 2, "batch_size": 8, "shards": 2,
                    "benchmark": {"stamps": 64, "batch_sizes": [8, 32, 1000]},
                    "scenes": [{"name": "plus", "g1": .01, "g2": 0.},
                               {"name": "minus", "g1": -.01, "g2": 0.}],
@@ -29,96 +30,152 @@ TINY = {
 
 @pytest.fixture(scope="module")
 def experiment(tmp_path_factory):
-    root = tmp_path_factory.mktemp("split")
+    root = tmp_path_factory.mktemp("staged")
     config = Config.from_dict(TINY)
     run = RunDir(root / "training")
     train(config, run)
-    sn = evaluate(config, root / "shearnet", estimator="shearnet", run=run, chunk_size=2)
-    ng = evaluate(config, root / "ngmix", estimator="ngmix", chunk_size=1)
-    return root, config, run, sn, ng
+    catalog = evaluate(config, root / "eval", run=run, chunk_size=2)
+    return root, config, run, catalog
 
 
-def test_independent_inputs_and_exact_merge(experiment):
-    root, _, _, sn, ng = experiment
-    output = merge(sn, ng, root / "merged.fits")
-    repeat = merge(sn, ng, root / "merged-repeat.fits")
-    assert output.read_bytes() == repeat.read_bytes()
-    with fits.open(sn) as a, fits.open(ng) as b, fits.open(output) as c:
-        assert a["TRUTH"].data.tobytes() == b["TRUTH"].data.tobytes()
-        assert a["STAMP"].data.tobytes() == b["STAMP"].data.tobytes()
-        assert c["SHEARNET"].data.tobytes() == a["SHEARNET"].data.tobytes()
-        assert c["NGMIX"].data.tobytes() == b["NGMIX"].data.tobytes()
-        assert c[0].header["SCHEMAV"] == 2
+def _measurements(path):
+    """Every per-record value of a catalog but the CPU timings."""
+    with fits.open(path) as hdul:
+        return {(table, name): np.array(hdul[table].data[name])
+                for table in ("TRUTH", "STAMP", "SHEARNET", "NGMIX")
+                for name in hdul[table].columns.names if not name.endswith("cpu_seconds")}
+
+
+def _assert_same(a, b):
+    assert a.keys() == b.keys()
+    for key in a:
+        np.testing.assert_array_equal(a[key], b[key], err_msg=str(key))
+
+
+def test_one_catalog_measures_both_estimators_on_the_same_stamps(experiment):
+    _, _, _, catalog = experiment
+    with fits.open(catalog) as c:
+        assert c[0].header["SCHEMAV"] == 2 and c[0].header["NSHARD"] == 2
+        assert c[0].header["ESTIMATR"] == "shearnet,ngmix"
         assert len(np.unique(c["TRUTH"].data["observation_uid"])) == 8
         uids = c["TRUTH"].data["object_uid"].reshape(4, 2)
         assert np.all(uids == uids[0])
-        assert "NGMIX" not in a and "SHEARNET" not in b
+        assert np.array_equal(c["TRUTH"].data["record_id"], np.arange(8))
+        for table in ("STAMP", "SHEARNET", "NGMIX"):
+            assert np.array_equal(c[table].data["observation_uid"],
+                                  c["TRUTH"].data["observation_uid"])
+        assert np.all(c["SHEARNET"].data["flags_original"] == 0)
+        assert np.all(c["NGMIX"].data["flags_original"] == 0)
 
 
-def _perturbed(source, target, table, column, factor):
-    with fits.open(source) as hdul:
-        hdul[table].data[column][0] *= factor
-        hdul.writeto(target, checksum=True)
-    return target
+def test_shards_workers_and_chunks_do_not_change_measurements(experiment):
+    root, config, run, catalog = experiment
+    other = config.with_overrides({"run_options": {"ncores": 2},
+                                   "evaluation": {"shards": 1}})
+    again = evaluate(other, root / "one-shard", run=run, chunk_size=1)
+    _assert_same(_measurements(catalog), _measurements(again))
 
 
-def test_merge_rejects_changed_inputs(experiment):
-    root, _, _, sn, ng = experiment
-    bad = _perturbed(ng, root / "wrong.fits", "STAMP", "input_fingerprint", 1.01)
-    with pytest.raises(ValueError, match="STAMP.input_fingerprint"):
-        merge(sn, bad, root / "must-not-exist.fits")
-    assert not (root / "must-not-exist.fits").exists()
+def test_shearnet_measures_the_very_images_ngmix_fitted(experiment, tmp_path):
+    """Each stored stamp's fingerprint is the one the prepare stage took of the
+    image ngmix fitted: the original galaxy and PSF and every metacal product."""
+    _, config, run, _ = experiment
+    kept = config.with_overrides({"evaluation": {"keep_images": True}})
+    catalog = evaluate(kept, tmp_path, run=run)
+    import h5py
+    with fits.open(catalog) as c:
+        stamp = c["STAMP"].data
+        for index in range(2):
+            with h5py.File(images_path(tmp_path, index), "r") as images:
+                galaxy, psf = images["galaxy"][...], images["psf"][...]
+                which = images["psf_index"][...]
+            with h5py.File(tables_path(tmp_path, index), "r") as tables:
+                ids = tables["TRUTH"]["record_id"][...]
+            for i, record in enumerate(ids):
+                np.testing.assert_allclose(fingerprint(galaxy[i, 0]),
+                                           stamp["input_fingerprint"][record, 0], rtol=1e-6)
+                np.testing.assert_allclose(fingerprint(psf[which[i, 0]]),
+                                           stamp["input_fingerprint"][record, 1], rtol=1e-6)
+                for v in range(1, 10):
+                    expected = stamp["metacal_fingerprint"][record, v - 1]
+                    np.testing.assert_allclose(fingerprint(galaxy[i, v]), expected[0],
+                                               rtol=1e-5, atol=1e-4)
+                    np.testing.assert_allclose(fingerprint(psf[which[i, v]]), expected[1],
+                                               rtol=1e-5, atol=1e-6)
+            # a galaxy's 10 PSF stamps are 6 distinct images, stored once each
+            assert len(psf) == 6
 
 
-def test_merge_accepts_roundoff_between_devices(experiment):
-    """The ShearNet job renders on the GPU, ngmix on CPUs: the same stamps
-    agree to roundoff, and that must not stop the merge."""
-    root, _, _, sn, ng = experiment
-    near = _perturbed(ng, root / "roundoff.fits", "STAMP", "metacal_fingerprint", 1 + 1e-6)
-    near = _perturbed(near, root / "roundoff2.fits", "STAMP", "psf_g", 1 + 1e-9)
-    output = merge(sn, near, root / "merged-roundoff.fits")
-    with fits.open(output) as c, fits.open(near) as b:
-        assert c["STAMP"].data.tobytes() == b["STAMP"].data.tobytes()
+def test_stamps_are_deleted_once_measured_unless_kept(experiment, tmp_path):
+    _, config, run, _ = experiment
+    evaluate(config, tmp_path, run=run)
+    assert all(tables_path(tmp_path, i).exists() and predictions_path(tmp_path, i).exists()
+               and not images_path(tmp_path, i).exists() for i in range(2))
+    predictions_path(tmp_path, 0).unlink()
+    with pytest.raises(FileNotFoundError, match="prepare the shard again"):
+        service.predict(config, tmp_path, 0, run)
 
 
-def test_worker_count_and_chunk_size_do_not_change_measurements(experiment):
-    root, config, _, _, ng = experiment
-    parallel = config.with_overrides({"run_options": {"ncores": 2}})
-    other = evaluate(parallel, root / "parallel", estimator="ngmix", chunk_size=2)
-    with fits.open(ng) as a, fits.open(other) as b:
-        for table in ("TRUTH", "STAMP", "NGMIX"):
-            for name in a[table].columns.names:
-                if name.endswith("cpu_seconds"):
-                    continue
-                x, y = a[table].data[name], b[table].data[name]
-                if x.dtype.kind in "SU":
-                    np.testing.assert_array_equal(x, y)
-                else:
-                    np.testing.assert_array_equal(x, y)
-
-
-def test_resume_keeps_committed_results(experiment):
-    root, config, _, _, ng = experiment
+def test_resume_repeats_only_unfinished_shards(experiment):
+    root, config, run, catalog = experiment
     output = root / "interrupted"
 
-    class StopAfterCommit:
+    class StopAfterFirstShard:
         def check(self):
-            if (output / "progress.json").exists():
+            if tables_path(output, 0).exists():
                 raise Interrupted("test interruption")
 
     with pytest.raises(Interrupted):
-        evaluate(config, output, estimator="ngmix", chunk_size=1,
-                 checkpoint_seconds=.001, stop=StopAfterCommit())
+        evaluate(config, output, run=run, stop=StopAfterFirstShard())
     assert json.loads((output / "status.json").read_text())["state"] == "paused"
-    committed = {p.name: p.read_bytes() for p in (output / "shards").glob("*.fits")}
-    assert committed
-    resumed = evaluate(config, output, estimator="ngmix", resume=True, chunk_size=2)
-    for name, content in committed.items():
-        assert (output / "shards" / name).read_bytes() == content
-    with fits.open(ng) as a, fits.open(resumed) as b:
-        for name in a["NGMIX"].columns.names:
-            if not name.endswith("cpu_seconds"):
-                np.testing.assert_array_equal(a["NGMIX"].data[name], b["NGMIX"].data[name])
+    first = tables_path(output, 0).read_bytes()
+    assert not tables_path(output, 1).exists()
+    with pytest.raises(FileExistsError, match="--resume"):
+        evaluate(config, output, run=run)
+    resumed = evaluate(config, output, run=run, resume=True)
+    assert tables_path(output, 0).read_bytes() == first
+    _assert_same(_measurements(catalog), _measurements(resumed))
+
+
+def test_resume_rejects_a_changed_seed(experiment):
+    root, config, run, _ = experiment
+    wrong = config.with_overrides({"evaluation": {"seed": 11}})
+    with pytest.raises(ValueError, match="another evaluation"):
+        evaluate(wrong, root / "eval", run=run, resume=True)
+
+
+def test_the_catalog_says_what_the_work_cost(experiment):
+    _, _, _, catalog = experiment
+    with fits.open(catalog) as c:
+        timing = {r["key"]: r["value"] for r in c["TIMING"].data}
+        assert int(timing["shearnet.shearnet_images"]) == 8 * 10
+        assert float(timing["shearnet.shearnet_compile_seconds"]) > 0
+        assert float(timing["shearnet.shearnet_inference_seconds"]) > 0
+        # the network alone, on the first shard's stamps already on the device; a
+        # batch size larger than the stamps is skipped, the fastest is reported
+        per_stamp = json.loads(timing["shearnet.shearnet_benchmark_seconds_per_stamp"])
+        assert set(per_stamp) == {"8", "32"} and all(v > 0 for v in per_stamp.values())
+        best = int(timing["shearnet.shearnet_benchmark_best_batch_size"])
+        assert float(timing["shearnet.shearnet_benchmark_best_seconds_per_stamp"]) == min(
+            per_stamp.values()) == per_stamp[str(best)]
+        assert int(timing["shearnet.shearnet_benchmark_stamps"]) == 64
+        assert timing["shearnet.shearnet_benchmark_input"].startswith("this job's stamps")
+        for estimator in ("shearnet", "ngmix"):  # the hardware is named for both
+            assert timing[f"{estimator}.cpu_model"] and int(timing[f"{estimator}.cpus"]) >= 1
+        assert timing["shearnet.device_kind"]
+        # two galaxies, six distinct PSF stamps each
+        assert int(timing["ngmix.ngmix_psf_fits"]) == 12
+        assert int(timing["ngmix.failures_raised"]) == 0
+        table = c["NGMIX"].data
+        assert np.all(table["metacal_psf_cpu_seconds"] < table["metacal_cpu_seconds"])
+        assert np.all(table["metacal_image_cpu_seconds"] > 0)
+        assert np.all(table["metacal_image_cpu_seconds"] + table["metacal_psf_cpu_seconds"]
+                      < table["metacal_cpu_seconds"])
+        assert np.all(table["metacal_psf_uncached_cpu_seconds"]
+                      >= table["metacal_psf_cpu_seconds"])
+        spent = table["fit_psf_cpu_seconds"].sum() + table["metacal_psf_cpu_seconds"].sum()
+        np.testing.assert_allclose(spent, float(timing["ngmix.ngmix_psf_cpu_seconds"]),
+                                   rtol=1e-6)
 
 
 def test_shearnet_preparation_never_fits_em5(monkeypatch):
@@ -140,7 +197,7 @@ def test_shearnet_preparation_never_fits_em5(monkeypatch):
 
 def _task(observations, estimator, object_uid=None):
     return dict(object_uid=object_uid or digest("object"), observations=observations,
-                scale=.141, step=.01, psf="dilate", estimator=estimator,
+                scale=.141, step=.01, psf="dilate", estimators=(estimator,),
                 psf_model="em3", gal_model="gauss")
 
 
@@ -243,92 +300,35 @@ def test_a_psf_mixture_that_cannot_be_attached_is_a_flagged_row(monkeypatch):
 
 def test_fingerprints_see_where_the_pixels_are():
     """Sums alone cannot tell an image from its rotation; the projections can."""
-    from shearnet.evaluation.identity import fingerprint
-    from shearnet.io.merge import agree
-
     image = _observations(Config.from_dict(TINY), [(.01, 0.)])[0][2].image
-    same = fingerprint(image * (1 + 1e-7))
-    assert agree("input_fingerprint", fingerprint(image), same)
+    base = fingerprint(image)
+    scale = abs(base[0])
+    assert np.all(np.abs(fingerprint(image * (1 + 1e-7)) - base) <= 1e-5 * scale)
     for moved in (np.rot90(image), np.fliplr(image), np.roll(image, 1, axis=0)):
-        assert not agree("input_fingerprint", fingerprint(image), fingerprint(moved))
+        assert np.max(np.abs(fingerprint(moved) - base)) > 1e-3 * scale
 
 
-def test_merge_tolerance_does_not_depend_on_the_other_rows():
-    from shearnet.io.merge import agree
-
-    assert not agree("psf_T_hsm", np.array([1e6, 1.0]), np.array([1e6, 2.0]))
-    assert not agree("psf_T_hsm", np.array([1.0]), np.array([2.0]))
-    assert agree("psf_T_hsm", np.array([1e6, 1.0]), np.array([1e6, 1.0 + 1e-9]))
-    # a round PSF: psf_g ~ 0 differs by roundoff between devices, not 1e-4 of itself
-    assert agree("psf_g", np.array([[1e-17, 0.0]]), np.array([[3.7e-16, -2e-16]]))
-    assert not agree("psf_g", np.array([[1e-17, 0.0]]), np.array([[1e-6, 0.0]]))
-    # a stamp sum near zero is judged against its stamp, not its own size
-    assert agree("flux_stamp", np.array([0.0]), np.array([1e-3]), np.array([5e4]))
-    assert not agree("flux_stamp", np.array([0.0]), np.array([50.0]), np.array([5e4]))
-
-
-def test_the_catalogs_say_what_the_work_cost(experiment):
-    _, _, _, sn, ng = experiment
-    with fits.open(sn) as a, fits.open(ng) as b:
-        shearnet = {r["key"]: r["value"] for r in a["TIMING"].data}
-        ngmix = {r["key"]: r["value"] for r in b["TIMING"].data}
-        assert int(shearnet["shearnet_images"]) == 8 * 10
-        assert float(shearnet["shearnet_compile_seconds"]) > 0
-        assert float(shearnet["shearnet_inference_seconds"]) > 0
-        # the network alone, on this job's stamps already on the device; a batch
-        # size larger than the stamps is skipped, the fastest is reported
-        per_stamp = json.loads(shearnet["shearnet_benchmark_seconds_per_stamp"])
-        assert set(per_stamp) == {"8", "32"} and all(v > 0 for v in per_stamp.values())
-        best = int(shearnet["shearnet_benchmark_best_batch_size"])
-        assert float(shearnet["shearnet_benchmark_best_seconds_per_stamp"]) == min(
-            per_stamp.values()) == per_stamp[str(best)]
-        assert int(shearnet["shearnet_benchmark_stamps"]) == 64
-        assert shearnet["shearnet_benchmark_input"].startswith("this job's stamps")
-        assert "shearnet_benchmark_stamps" not in ngmix
-        for timing in (shearnet, ngmix):  # the hardware is named in both catalogs
-            assert timing["device_kind"] and timing["cpu_model"] and int(timing["cpus"]) >= 1
-        # two galaxies, six distinct PSF stamps each
-        assert int(ngmix["ngmix_psf_fits"]) == 12
-        assert int(ngmix["failures_raised"]) == 0
-        table = b["NGMIX"].data
-        assert np.all(table["metacal_psf_cpu_seconds"] < table["metacal_cpu_seconds"])
-        assert np.all(table["metacal_image_cpu_seconds"] > 0)
-        assert np.all(table["metacal_image_cpu_seconds"] + table["metacal_psf_cpu_seconds"]
-                      < table["metacal_cpu_seconds"])
-        assert np.all(table["metacal_psf_uncached_cpu_seconds"]
-                      >= table["metacal_psf_cpu_seconds"])
-        spent = table["fit_psf_cpu_seconds"].sum() + table["metacal_psf_cpu_seconds"].sum()
-        np.testing.assert_allclose(spent, float(ngmix["ngmix_psf_cpu_seconds"]), rtol=1e-6)
-
-
-def test_resume_rejects_a_changed_seed(experiment):
-    root, config, _, _, _ = experiment
-    wrong = config.with_overrides({"evaluation": {"seed": 11}})
-    with pytest.raises(ValueError, match="resume inputs"):
-        evaluate(wrong, root / "ngmix", estimator="ngmix", resume=True)
-
-
-def test_allocation_kill_preserves_committed_observations(tmp_path):
+def test_allocation_kill_preserves_finished_shards(tmp_path):
     import os
     import signal
     import subprocess
     import sys
     import time
-    config = Config.from_dict(TINY).with_overrides({"evaluation": {"nobj": 8}})
+    config = Config.from_dict(TINY).with_overrides({"evaluation": {
+        "nobj": 8, "shards": 4, "estimators": ["ngmix"], "metacal": {"shearnet": False}}})
     config_path = tmp_path / "config.yaml"
     config.save(config_path)
     output = tmp_path / "killed"
     args = [sys.executable, "-m", "shearnet.cli.evaluate", "--config", str(config_path),
-            "--estimator", "ngmix", "--output", str(output), "--chunk-size", "1",
-            "--checkpoint-seconds", ".001", "--quiet"]
+            "--output", str(output), "--chunk-size", "1", "--quiet"]
     with (tmp_path / "eval.log").open("w") as log:
         process = subprocess.Popen(args, stdout=log, stderr=log, start_new_session=True)
         try:
-            deadline = time.monotonic() + 90
-            while not (output / "progress.json").exists():
+            deadline = time.monotonic() + 120
+            while not tables_path(output, 0).exists():
                 assert process.poll() is None, (tmp_path / "eval.log").read_text()
                 if time.monotonic() >= deadline:
-                    pytest.fail("evaluation did not commit a checkpoint within 90 seconds")
+                    pytest.fail("evaluation did not finish a shard within 120 seconds")
                 time.sleep(.05)
             os.killpg(process.pid, signal.SIGKILL)
             assert process.wait(timeout=10) == -signal.SIGKILL
@@ -336,12 +336,12 @@ def test_allocation_kill_preserves_committed_observations(tmp_path):
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=10)
-    committed = {p.name: p.read_bytes() for p in (output / "shards").glob("*.fits")}
-    assert committed
-    result = subprocess.run(args + ["--resume"], capture_output=True, text=True, timeout=120)
+    finished = {p.name: p.read_bytes() for p in (output / "prepare").glob("shard-*.h5")}
+    assert finished
+    result = subprocess.run(args + ["--resume"], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
-    for name, data in committed.items():
-        assert (output / "shards" / name).read_bytes() == data
-    with fits.open(output / "ngmix.fits") as hdul:
-        assert len(hdul["NGMIX"].data) == 32
+    for name, data in finished.items():
+        assert (output / "prepare" / name).read_bytes() == data
+    with fits.open(output / "merged.fits") as hdul:
+        assert len(hdul["NGMIX"].data) == 32 and "SHEARNET" not in hdul
         assert np.array_equal(hdul["TRUTH"].data["record_id"], np.arange(32))

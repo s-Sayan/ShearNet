@@ -40,6 +40,8 @@ dependencies = [
     "pyyaml>=5.4",
     # catalogs in, evaluation catalogs out
     "astropy>=5.0",
+    # the evaluation's shards between its stages
+    "h5py>=3.0",
 ]
 
 [project.optional-dependencies]
@@ -73,7 +75,6 @@ Repository = "https://github.com/s-Sayan/ShearNet.git"
 [project.scripts]
 shearnet-train = "shearnet.cli.train:main"
 shearnet-eval = "shearnet.cli.evaluate:main"
-shearnet-merge = "shearnet.io.merge:main"
 shearnet-pipeline = "shearnet.cli.pipeline:main"
 
 [tool.setuptools.packages.find]

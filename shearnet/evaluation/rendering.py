@@ -147,8 +147,8 @@ class EvaluationRenderer:
             obs_g1, obs_g2 = compose_shear(p["g1"], p["g2"], p["base_g1"], p["base_g2"])
             truth.labels_raw = dict(truth.labels_raw, g1=obs_g1, g2=obs_g2)
 
-        # on JAX's default device: the GPU in the ShearNet job, the CPU in the
-        # ngmix job (JAX_PLATFORMS=cpu); the merge allows for the roundoff
+        # on JAX's default device: the CPU in the pipeline's prepare stage
+        # (JAX_PLATFORMS=cpu); both estimators measure these same stamps
         gal, psf = render_truth(truth, self.cfg,
                                 trace_psf_shear=config.get("simulation.apply_psf_shear"))
         gal = gal + truth.noise

@@ -317,6 +317,15 @@ FIELDS: Dict[str, Field] = {
         "list[str]", ["shearnet", "ngmix"], "What is measured on every stamp."),
     "evaluation.batch_size": Field(
         "int", 4096, "Stamps per ShearNet forward pass.", check=_positive),
+    "evaluation.shards": Field(
+        "int", 20, "The catalog rows are split into this many contiguous shards, each "
+        "prepared by one CPU task (render, metacal, ngmix) and measured by one GPU task "
+        "(ShearNet), in the pipeline a Slurm array element each. Never more than nobj.",
+        check=_positive),
+    "evaluation.keep_images": Field(
+        "bool", False, "Keep each shard's stamps (original and metacal galaxy and PSF "
+        "images, ~22 GB per 200k observations) after ShearNet has measured them. Without "
+        "them, measuring a shard with ShearNet again means preparing it again."),
     "evaluation.scenes": Field(
         "scenes", [dict(s) for s in DEFAULT_SCENES], "Applied reduced shears to "
         "render, each {name, g1, g2}. Every scene is rendered from the same "
@@ -335,8 +344,8 @@ FIELDS: Dict[str, Field] = {
     "evaluation.metacal.shearnet": Field(
         "bool", True, "Also run ShearNet on the nine metacal images ngmix fits."),
     "evaluation.benchmark.stamps": Field(
-        "int", 32768, "After the ShearNet evaluation, this many of its stamp pairs are "
-        "kept on the GPU and the network is timed on them alone: compiled and warmed up "
+        "int", 32768, "In the first shard's ShearNet task, this many of its stamp pairs "
+        "are kept on the GPU and the network is timed on them alone: compiled and warmed up "
         "first, every pass waited for, no copying between host and device. 0 skips it.",
         check=_non_negative),
     "evaluation.benchmark.batch_sizes": Field(

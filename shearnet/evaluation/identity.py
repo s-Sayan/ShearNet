@@ -83,13 +83,11 @@ def _patterns(shape):
 def fingerprint(image):
     """``sum |x|`` and the projections of an image on fixed random +-1 patterns.
 
-    The two evaluation jobs render on different devices (ShearNet on the GPU,
-    ngmix on CPUs), so the same observation agrees between them only to
-    roundoff, never bit for bit. Every entry is linear in the pixels (or bounded
-    by ``sum |x|``), so roundoff moves it by ~1e-7 of ``sum |x|``. A different
-    galaxy, noise field or PSF -- or the same image rotated, flipped or shifted
-    -- moves the projections by about ``sum |x| / sqrt(npix)``, hundreds of times
-    the merge's tolerance on a 53x53 stamp. Four float32 numbers per image.
+    Four float32 numbers per image that identify it: every entry is linear in
+    the pixels (or bounded by ``sum |x|``), so roundoff moves it by ~1e-7 of
+    ``sum |x|``, while a different galaxy, noise field or PSF -- or the same
+    image rotated, flipped or shifted -- moves the projections by about
+    ``sum |x| / sqrt(npix)``.
     """
     x = np.asarray(image, dtype=np.float64)
     projections = np.tensordot(_patterns(x.shape), x, axes=x.ndim)

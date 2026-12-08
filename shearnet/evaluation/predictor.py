@@ -140,11 +140,17 @@ class RunPredictor:
         return results
 
     def __call__(self, galaxy_images, psf_images, batch_size: int = 4096) -> np.ndarray:
-        """``(N, len(output_keys))`` predictions, forwarded ``batch_size`` at a time."""
+        """``(N, len(output_keys))`` predictions, forwarded ``batch_size`` at a time.
+
+        Every batch is queued on the device before any result is copied back,
+        so the device never waits for the host between batches.
+        """
         import jax.numpy as jnp
 
         if self.uses_psf and psf_images is None:
             raise ValueError("this model takes PSF stamps")
+        if not self.uses_psf:
+            psf_images = None
         n = len(galaxy_images)
         out = []
         for start in range(0, n, batch_size):
@@ -156,8 +162,9 @@ class RunPredictor:
                 galaxy = np.pad(galaxy, ((0, batch_size - count), (0, 0), (0, 0)))
                 if psf is not None:
                     psf = np.pad(psf, ((0, batch_size - count), (0, 0), (0, 0)))
-            out.append(np.asarray(self._jitted(jnp.asarray(galaxy),
-                       None if psf is None else jnp.asarray(psf)))[:count])
+            out.append((self._jitted(jnp.asarray(galaxy),
+                                     None if psf is None else jnp.asarray(psf)), count))
         if not out:
             return np.zeros((0, len(self.output_keys)))
-        return np.concatenate(out, axis=0).astype(float)
+        return np.concatenate([np.asarray(values)[:count] for values, count in out],
+                              axis=0).astype(float)

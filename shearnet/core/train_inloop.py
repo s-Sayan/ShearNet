@@ -405,7 +405,10 @@ def train_model_inloop(
             rng_key, shuffle_key = jax.random.split(rng_key)
             idx_mat = gen.batches(train_ids, key=shuffle_key)
 
-        train_loss = resume["loss_sum"] if cursor else 0.0
+        # Summed on the device: reading each step's loss back (float()) would make
+        # the host wait for every step before queueing the next, leaving the GPU
+        # idle while Python runs. It is read once per epoch, or at a checkpoint.
+        train_loss = jnp.asarray(resume["loss_sum"] if cursor else 0.0)
         response_sum = (resume["response_sum"] if cursor else
                         jnp.zeros(len(RESPONSE_TERMS) + 2))
         for s in range(cursor, steps_per_epoch):
@@ -418,10 +421,10 @@ def train_model_inloop(
                 state, batch_loss = result
             if use_ema:
                 ema_params = _ema_update(ema_params, state.params)
-            train_loss += float(batch_loss)
+            train_loss = train_loss + batch_loss
             save_progress(epoch, s + 1, idx_mat, train_loss, response_sum)
         save_progress(epoch, steps_per_epoch, idx_mat, train_loss, response_sum, force=True)
-        train_loss /= steps_per_epoch
+        train_loss = float(train_loss) / steps_per_epoch
         train_losses.append(train_loss)
         record["train_loss"] = float(train_loss)
         if response.enabled:
@@ -454,16 +457,16 @@ def train_model_inloop(
             continue
 
         eval_state = state.replace(params=ema_params) if use_ema else state
-        val_loss = 0.0
+        val_loss = jnp.asarray(0.0)
         per_key_sum = jnp.zeros(n_out)
         for s in range(val_steps):
             # Keyed by batch position, not epoch: a given stamp sees the same
             # noise every epoch, so the validation loss is comparable and
             # patience reacts to the model rather than to the draw.
             l, pk = eval_step(eval_state, val_batches[s], jax.random.fold_in(val_noise_key, s))
-            val_loss += float(l)
+            val_loss = val_loss + l
             per_key_sum = per_key_sum + pk
-        val_loss /= val_steps
+        val_loss = float(val_loss) / val_steps
         val_losses.append(val_loss)
         val_per_key = per_key_sum / val_steps
         val_losses_per_key.append(val_per_key)

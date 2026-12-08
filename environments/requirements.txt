@@ -7,3 +7,4 @@ tqdm
 optax
 matplotlib
 scipy
+h5py

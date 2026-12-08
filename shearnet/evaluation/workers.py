@@ -1,7 +1,7 @@
 """CPU work on one object at a time, with no random state shared between objects.
 
 A task is one catalog galaxy and every observation of it still to measure (all
-scenes and ring stations). Grouping by galaxy is what makes the ngmix job
+scenes and ring stations). Grouping by galaxy is what makes the ngmix fits
 affordable: the PSF is not rotated and does not depend on the applied shear, so
 the 10 PSF fits per observation (original + 9 metacal products) are fits to only
 6 distinct images per galaxy -- the original PSF, the dilated reconvolution PSF
@@ -150,6 +150,9 @@ def _ngmix_values(obs, products, uid, psfs, preparation):
 def perform(task):
     """Measure every observation in ``task``: one galaxy, many scenes/stations.
 
+    ``task["estimators"]`` says what to keep: for ngmix the fits, for ShearNet
+    the stamps it will be shown (each observation's original and metacal images
+    with their PSFs), so both estimators share one set of metacal products.
     Fit failures are flagged rows; ``errors`` lists them as
     ``(record, message)`` so the job can report what went wrong.
     """
@@ -169,7 +172,7 @@ def perform(task):
                 np.stack([fingerprint(products[t].image), fingerprint(products[t].psf.image)])
                 if t in products else np.stack([nan, nan]) for t in METACAL_TYPES]),
         }
-        if task["estimator"] == "shearnet":
+        if "shearnet" in task["estimators"]:
             variants = [obs] + [products.get(t) for t in METACAL_TYPES]
             result["galaxy"] = np.stack([
                 v.image if v is not None else np.full_like(obs.image, np.nan)
@@ -177,7 +180,7 @@ def perform(task):
             result["psf"] = np.stack([
                 v.psf.image if v is not None else np.full_like(obs.psf.image, np.nan)
                 for v in variants]).astype(np.float32)
-        else:
+        if "ngmix" in task["estimators"]:
             result["values"], fit_errors = _ngmix_values(obs, products, uid, psfs, preparation)
             errors += [(record, message) for message in fit_errors]
         records[record] = result

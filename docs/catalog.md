@@ -1,8 +1,9 @@
 # The evaluation catalog
 
-Each evaluator writes its estimator's raw measurements, shared truth and stamp
-properties to a standalone FITS file. `shearnet-merge` joins the two complete
-catalogs after checking that both jobs observed the same things.
+The evaluation writes both estimators' raw measurements, the truth and the
+stamp properties to one FITS file, `merged.fits`. ShearNet and ngmix measure
+the very same stamps: each is rendered once, and its metacal products made
+once.
 
 Schema 2 keeps the scientific columns and adds SHA-256 object and observation
 UIDs plus fingerprints of the original and metacal images. It is the current
@@ -17,9 +18,7 @@ Every per-record table (`TRUTH`, `STAMP`, `SHEARNET`, `NGMIX`) has one row per
 
     record_id = (scene_id * n_rotations + rotation_id) * n_objects + catalog_row
 
-The tables line up row for row. The merge verifies `observation_uid`, the
-shared truth and the image fingerprints; a row number alone is not proof of a
-match.
+The tables line up row for row.
 
 * A **scene** (`SCENES`: `scene_id`, `name`, `g1`, `g2`) is one applied reduced
   shear. The default five are `zero`, `g1_plus`, `g1_minus`, `g2_plus`,
@@ -98,21 +97,15 @@ separately, keep the objects good in both signs (all flags 0, finite `Rpsf` and
 corrected shape is `g_noshear - Rbar_psf @ psf_g` for both signs. Average the
 corrected shapes and `Rgamma` over the stations (an object failed at one
 station is failed), then form the paired estimator `<(e+ - e-)/2> / <R>`.
-**Rendering and the merge.** Stamps are rendered in float64 on JAX's default
-device -- the GPU in the ShearNet job, the CPU in the ngmix job -- and cast to
-float32. The two devices agree to roundoff, not bit for bit, so `STAMP` records a
-fingerprint of every image both jobs measured -- the original galaxy and PSF
-stamps and the galaxy and PSF image of each metacal product: `sum |x|` and the
-image's projections on three fixed random +-1 patterns. Roundoff moves them by
-~1e-7 of `sum |x|`; a different galaxy, noise field or PSF, or the same image
-rotated, flipped or shifted, moves the projections hundreds of times the merge's
-tolerance. The merge requires every shared `TRUTH` and `STAMP` value to agree,
-each on its own: integers and identifiers exactly, floats to 1e-4 of their own
-size, fingerprints to 1e-4 of their image's `sum |x|`, and `flux_stamp` (which
-can sit near zero) to 1e-4 of its stamp's `sum |x|`, each with an absolute floor
-of 1e-12 for values at zero (a round PSF's `psf_g` differs by ~1e-16 there). The merged file takes
-`TRUTH` and `STAMP` from the ngmix job and copies both measurement tables
-unchanged.
+**Rendering.** Stamps are rendered in float64 on the CPUs of the prepare stage
+and cast to float32, once per observation; ngmix fits them and ShearNet measures
+the same float32 stamps and the same metacal products. `STAMP` records a
+fingerprint of every image measured -- the original galaxy and PSF stamps and
+the galaxy and PSF image of each metacal product: `sum |x|` and the image's
+projections on three fixed random +-1 patterns -- so two catalogs can be checked
+for having seen the same images. A different galaxy, noise field or PSF, or the
+same image rotated, flipped or shifted, moves the projections by about
+`sum |x| / sqrt(npix)`.
 
 **Pairing in metacal.** Every scene and station of a galaxy uses the same
 metacal fixnoise field. Schema 1 drew a separate one per scene.
@@ -186,7 +179,7 @@ count.
 | `catalog_row` | i8 |  | row of the evaluation catalog this object is drawn from (0-based); the same galaxy in every scene and station |
 | `scene_id` | i2 |  | index into the SCENES table |
 | `rotation_id` | i2 |  | index into the ROTATIONS table |
-| `input_fingerprint` | f4 2x4 |  | sum |x| and three fixed random projections of the galaxy stamp and of the PSF stamp; the merge checks both jobs saw the same images |
+| `input_fingerprint` | f4 2x4 |  | sum |x| and three fixed random projections of the galaxy stamp and of the PSF stamp, which identify the images measured |
 | `metacal_fingerprint` | f4 9x2x4 |  | the same for the galaxy and PSF image of each metacal product, in METACAL_TYPES order; NaN where ngmix made none |
 | `psf_g` | f8 2 |  | ngmix adaptive-moment ellipticity of the PSF stamp, epsilon convention |
 | `psf_T_hsm` | f8 | arcsec2 | GalSim HSM 2 sigma^2 of the PSF stamp, sigma = det(M)^(1/4): a determinant size |

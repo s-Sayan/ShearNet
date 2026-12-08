@@ -82,8 +82,8 @@ TRUTH_COLUMNS = KEY_COLUMNS + [
 
 STAMP_COLUMNS = KEY_COLUMNS + [
     Column("input_fingerprint", "f4", (2, 4), description="sum |x| and three fixed random "
-           "projections of the galaxy stamp and of the PSF stamp; the merge checks both jobs "
-           "saw the same images"),
+           "projections of the galaxy stamp and of the PSF stamp, which identify the images "
+           "measured"),
     Column("metacal_fingerprint", "f4", (9, 2, 4), description="the same for the galaxy and "
            "PSF image of each metacal product, in METACAL_TYPES order; NaN where ngmix made "
            "none"),

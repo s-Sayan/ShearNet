@@ -7,13 +7,14 @@
 #SBATCH --mem=2G
 #SBATCH --time=4-00:00:00
 #SBATCH --output=slurm-%x-%j.out
-# Submit one config's job graph: training and ShearNet evaluation on GPUs, ngmix
-# evaluation on CPUs, then the merge. Run it from the repository root, either
+# Submit one config's job graph: training on a GPU, the prepare array (render,
+# metacal, ngmix) on CPUs, the ShearNet array on GPUs, then the merge. Run it from
+# the repository root, either
 #
 #   bash scripts/shearnet.sbatch CONFIG --time 4-00:00:00   # login node, no queue wait
 #   sbatch --time=4-00:00:00 scripts/shearnet.sbatch CONFIG  # as a tiny job
 #
-# The time limit applies to each compute job. Under sbatch it is this job's own
+# The time limit applies to the training job. Under sbatch it is this job's own
 # --time; with bash, pass --time (default 4-00:00:00). SHEARNET_TRAIN_ARGS=--overwrite
 # starts a new generation next to the existing ones.
 set -euo pipefail
