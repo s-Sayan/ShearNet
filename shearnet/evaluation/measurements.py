@@ -108,8 +108,8 @@ def fit_galaxy(runner, obs, psf_result, Tpsf):
 
     The PSF result is attached to ``obs.psf`` the way ngmix's ``PSFRunner``
     would have, so the galaxy fit is the one a refit of that PSF would give.
-    ``Tpsf`` is the adaptive-moment trace of ``obs.psf``'s stamp, the ``Tpsf``
-    superbit-lensing's ``ngmix_fit.py`` records. Not the PSF model's own T: an
+    ``Tpsf`` is the adaptive-moment trace of a PSF stamp, the ``Tpsf``
+    superbit-lensing's ``ngmix_fit.py`` records (see :func:`workers._measure`). Not the PSF model's own T: an
     em5 mixture's ``get_T`` is its unweighted second moment, which its broad,
     faint components put at ~8x the PSF's size on the SuperBIT PSFs.
     Errors propagate: the caller decides what a failed measurement records.

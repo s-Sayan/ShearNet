@@ -90,8 +90,10 @@ def _measure(variant, target, obs, uid, psfs):
     from ..methods.ngmix import build_runners, set_tguess
 
     psf_result, psf_seconds, ran_now, error = psfs.fit(target.psf)
-    # once per distinct PSF stamp, like the fit; outside the timed fit
-    Tpsf = psfs.measure(target.psf)["psf_T_admom"]
+    # once per distinct PSF stamp, like the fit; outside the timed fit. As
+    # superbit-lensing's ngmix_fit.py records it: noshear's is the original PSF,
+    # every other product's is the PSF it was fitted with
+    Tpsf = psfs.measure(obs.psf if variant == "noshear" else target.psf)["psf_T_admom"]
     start = time.process_time()
     row = empty_fit()
     if error is None and psf_result["flags"] == 0:

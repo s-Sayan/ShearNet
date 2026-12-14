@@ -289,8 +289,15 @@ def make_render_one(
 
         obj = jgs.Convolve(gal, psf, gsparams=gsp)
         gal_im = obj.drawImage(nx=npix, ny=npix, scale=scale, method=method, dtype=dtype).array
+        # The PSF stamp goes through the same pinned FFT as the galaxy, so it is
+        # the PSF the galaxy was convolved with. Drawn alone, a PSFEx
+        # InterpolatedImage takes the real-space path, which keeps the power
+        # above the pixel Nyquist frequency that the pinned FFT drops: that stamp
+        # differed from the PSF in the galaxy image by ~1% in size and ~0.01 in
+        # ellipticity, and every estimator that deconvolves by the stamp --
+        # metacal included -- then mismeasured galaxies near the PSF size.
         psf_im = (
-            psf.withGSParams(gsp)
+            jgs.Convolve(jgs.DeltaFunction(), psf, gsparams=gsp)
             .drawImage(nx=npix, ny=npix, scale=scale, method=method, dtype=dtype)
             .array
         )

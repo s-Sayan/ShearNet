@@ -158,10 +158,35 @@ def test_superbit_render_matches_galsim():
     except FileNotFoundError:
         pytest.skip("no PSFEx files available")
     gj, pj = render_truth(t, cfg)
-    gg, pg = _galsim_reference(t, cfg, n)
+    gg, _ = _galsim_reference(t, cfg, n)
     assert len(set(t.psf_files)) > 1, "test should exercise >1 PSFEx file"
     assert _rel(gj, gg) < 1e-4
-    assert _rel(pj, pg) < 1e-12      # no_pixel: PSF stamp is exact
+
+
+@needs_f64
+def test_psf_stamp_is_the_psf_the_galaxy_was_convolved_with():
+    """Every estimator deconvolves by the PSF stamp, so it must be the PSF in the
+    galaxy image: a centred point source through the same render is the stamp.
+
+    A PSFEx model drawn on its own takes the real-space path and keeps the power
+    above the pixel Nyquist frequency that the galaxy's pinned FFT drops; that
+    stamp was ~1% too large or small and ~0.01 off in ellipticity, and biased the
+    shear of galaxies near the PSF size (UT3's m and c at T/Tpsf > 0.5).
+    """
+    import dataclasses
+    n = 4
+    cfg = JaxRenderConfig(npix=NPIX, scale=SCALE, psf_fwhm=FWHM, exp="superbit",
+                          batch_size=n, fft_size=256)
+    try:
+        t = sample_truth(n, cfg, seed=0, add_noise=False)
+    except FileNotFoundError:
+        pytest.skip("no PSFEx files available")
+    _, psf = render_truth(t, cfg)
+    point = {k: np.zeros_like(v) for k, v in t.params.items()}
+    point.update(hlr=np.full(n, 1e-5), flux=np.ones(n),
+                 psf_x=t.params["psf_x"], psf_y=t.params["psf_y"])
+    gal, _ = render_truth(dataclasses.replace(t, params=point), cfg)
+    assert _rel(gal, psf) < 1e-6
 
 
 @needs_f64

@@ -178,6 +178,7 @@ def test_the_catalog_says_what_the_work_cost(experiment):
         assert float(timing["render.render_seconds"]) > 0
         assert len(json.loads(timing["render.task_seconds"])) == 2
         assert c[0].header["BACKEND"] == "jax-galsim/cpu"
+        assert c[0].header["TPSFDEF"] == "superbit"
         # two galaxies, six distinct PSF stamps each
         assert int(timing["ngmix.ngmix_psf_fits"]) == 12
         assert int(timing["ngmix.failures_raised"]) == 0
@@ -243,8 +244,10 @@ def test_each_distinct_psf_is_fitted_once_per_galaxy():
     assert measured[1]["metacal_psf_cpu_seconds"] == 0
 
 
-def test_tpsf_is_the_adaptive_moment_trace_of_each_variants_psf_stamp():
-    """Not the PSF model's own T, which for an EM mixture its wings inflate."""
+def test_tpsf_is_the_adaptive_moment_trace_superbit_records():
+    """noshear's is the original PSF's, every other variant's is its own PSF's --
+    as superbit-lensing's ngmix_fit.py records it. Not the PSF model's own T,
+    which for an EM mixture its wings inflate."""
     import ngmix
     from shearnet.evaluation.measurements import measure_psf
 
@@ -252,14 +255,15 @@ def test_tpsf_is_the_adaptive_moment_trace_of_each_variants_psf_stamp():
     record = perform(_task(observations, "ngmix"))["records"][0]
     values = record["values"]
     assert values["Tpsf_original"] == record["moments"]["psf_T_admom"]
+    assert values["Tpsf_noshear"] == values["Tpsf_original"]
     # the reconvolution PSF is the original deconvolved, dilated by 1 + 2 step
-    assert 1.0 < values["Tpsf_noshear"] / values["Tpsf_original"] < 1.1
-    assert values["Tpsf_1p"] == values["Tpsf_noshear"]
-    noshear_psf = ngmix.metacal.get_all_metacal(
-        observations[0][2], step=.01, psf="dilate", types=["noshear"],
-        rng=np.random.RandomState(0))["noshear"].psf.image
-    expected = measure_psf(np.asarray([noshear_psf]), .141, seed=0)["psf_T_admom"][0]
-    np.testing.assert_allclose(values["Tpsf_noshear"], expected, rtol=1e-4)  # admom tolerance
+    assert 1.0 < values["Tpsf_1p"] / values["Tpsf_original"] < 1.1
+    assert values["Tpsf_1m"] == values["Tpsf_2p"] == values["Tpsf_2m"] == values["Tpsf_1p"]
+    reconvolved = ngmix.metacal.get_all_metacal(
+        observations[0][2], step=.01, psf="dilate", types=["1p"],
+        rng=np.random.RandomState(0))["1p"].psf.image
+    expected = measure_psf(np.asarray([reconvolved]), .141, seed=0)["psf_T_admom"][0]
+    np.testing.assert_allclose(values["Tpsf_1p"], expected, rtol=1e-4)  # admom tolerance
 
 
 def test_a_shared_psf_fit_does_not_depend_on_which_observation_came_first():

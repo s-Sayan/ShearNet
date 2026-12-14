@@ -595,7 +595,8 @@ def assemble(config, output, run=None):
               "NSCENE": (len(scenes), "scenes"), "NROT": (len(rotations), "rotations"),
               "NSHARD": (count, "shards the evaluation ran in"),
               "MCALSTEP": (config.get("evaluation.metacal.step"), "one-sided shear"),
-              "MCALPSF": (config.get("evaluation.metacal.psf"), "reconvolution PSF")}
+              "MCALPSF": (config.get("evaluation.metacal.psf"), "reconvolution PSF"),
+              "TPSFDEF": ("superbit", "NGMIX Tpsf_<t> as superbit-lensing's ngmix_fit")}
     if checkpoint:
         header["CKPTSHA"] = (checkpoint, "")
         header["CKPTEPO"] = (run.read_manifest()["checkpoint"]["epoch"], "model epoch")
