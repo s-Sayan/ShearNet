@@ -19,7 +19,9 @@ when it is complete, so a file at its name is always whole: a stage skips the
 shards already there, and rerunning it after an interruption repeats only the
 rest.
 """
+import contextlib
 import hashlib
+import io
 import os
 import platform
 import threading
@@ -113,6 +115,56 @@ def _check(path, signature):
                          "implementation or model differ); move it aside to redo it")
 
 
+def _patiently(call, *args, patience=600.0):
+    """``call(*args)``, tried again while it fails with EAGAIN, for up to
+    ``patience`` seconds."""
+    deadline = time.monotonic() + patience
+    delay = 0.5
+    while True:
+        try:
+            return call(*args)
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise
+            if delay == 0.5:
+                logger.warning("file system busy (EAGAIN); retrying for up to %.0f s", patience)
+            time.sleep(delay)
+            delay = min(2 * delay, 30.0)
+
+
+class _PatientFile(io.FileIO):
+    """A new file for h5py whose reads and writes wait out EAGAIN.
+
+    Turing's /scratch (CephFS) fails the writes in flight with EAGAIN for up to
+    half a minute at the top of every hour. HDF5 gives up on the first one, which
+    loses the shard being written, so h5py writes through this file instead."""
+
+    def __init__(self, path):
+        super().__init__(path, "w+")
+
+    def write(self, data):
+        view = memoryview(data).cast("B")
+        at, done = self.tell(), 0
+        while done < len(view):
+            done += _patiently(os.pwrite, self.fileno(), view[done:], at + done)
+        self.seek(at + done)
+        return done
+
+    def readinto(self, buffer):
+        at = self.tell()
+        count = _patiently(os.preadv, self.fileno(), [memoryview(buffer).cast("B")], at)
+        self.seek(at + count)
+        return count
+
+
+@contextlib.contextmanager
+def _writing(path):
+    """A new HDF5 file at ``path``, written through a :class:`_PatientFile`."""
+    import h5py
+    with _PatientFile(path) as raw, h5py.File(raw, "w") as handle:
+        yield handle
+
+
 def _publish(tmp, path):
     """Rename a finished HDF5 file into place, durably."""
     with open(tmp, "rb") as handle:
@@ -169,7 +221,7 @@ def render(config, output, index, *, chunk_size=None, stop=None):
     began = time.monotonic()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(".writing")
-    with h5py.File(tmp, "w") as handle:
+    with _writing(tmp) as handle:
         galaxy = handle.create_dataset("galaxy", (nrec, npix, npix), "f4")
         for start in range(first, first + m, chunk_size):
             catalog_rows = np.arange(start, min(first + m, start + chunk_size))
@@ -289,10 +341,10 @@ def prepare(config, output, index, *, stop=None):
                                         observations=observations)
 
     output.joinpath("prepare").mkdir(parents=True, exist_ok=True)
-    images = None
+    images, images_open = None, contextlib.ExitStack()
     if variants:
         images_tmp = images_path(output, index).with_suffix(".writing")
-        images = h5py.File(images_tmp, "w")
+        images = images_open.enter_context(_writing(images_tmp))
         npix = renderer.cfg.npix
         galaxy = images.create_dataset("galaxy", (nrec, len(variants), npix, npix), "f4",
                                        chunks=(1, len(variants), npix, npix))
@@ -337,11 +389,11 @@ def prepare(config, output, index, *, stop=None):
             images.create_dataset("psf", data=np.stack(psf_stamps).astype(np.float32))
             images.create_dataset("psf_index", data=psf_index)
             images.attrs["identity"] = signature
-            images.close()
+            images_open.close()
             images = None
             _publish(images_tmp, images_path(output, index))
         tmp = target.with_suffix(".writing")
-        with h5py.File(tmp, "w") as handle:
+        with _writing(tmp) as handle:
             _write_tables(handle, tables, arrays)
             handle.attrs["identity"] = signature
             handle.attrs["first_row"] = first
@@ -352,8 +404,7 @@ def prepare(config, output, index, *, stop=None):
                 "cpu_model": _cpu_model(), "seconds": time.monotonic() - began})
         _publish(tmp, target)
     finally:
-        if images is not None:
-            images.close()
+        images_open.close()
     if not config.get("evaluation.keep_images"):
         source.unlink()
     logger.info("prepared shard %d: %d observations of catalog rows %d-%d", index, nrec,
@@ -455,7 +506,7 @@ def predict(config, output, index, run, *, predictor=None, stop=None):
     cols = columns(config)["SHEARNET"]
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(".writing")
-    with h5py.File(tmp, "w") as handle:
+    with _writing(tmp) as handle:
         _write_tables(handle, {"SHEARNET": cols}, {"SHEARNET": values})
         handle.attrs["identity"] = signature
         handle.attrs["timing"] = _json({

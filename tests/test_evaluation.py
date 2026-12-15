@@ -364,3 +364,35 @@ def test_allocation_kill_preserves_finished_shards(tmp_path):
     with fits.open(output / "merged.fits") as hdul:
         assert len(hdul["NGMIX"].data) == 32 and "SHEARNET" not in hdul
         assert np.array_equal(hdul["TRUTH"].data["record_id"], np.arange(32))
+
+
+def test_shard_files_wait_out_a_busy_file_system(tmp_path, monkeypatch):
+    """/scratch fails writes with EAGAIN for a while at the top of every hour;
+    a shard file written through it must come out whole, not end the job."""
+    import os
+    import h5py
+
+    real, calls = os.pwrite, {"n": 0}
+
+    def busy(fd, data, offset):
+        calls["n"] += 1
+        if calls["n"] % 3 == 1:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        if calls["n"] % 3 == 2:  # a short write
+            return real(fd, bytes(data)[: max(1, len(data) // 2)], offset)
+        return real(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", busy)
+    monkeypatch.setattr(service.time, "sleep", lambda seconds: None)
+    stamps = np.random.default_rng(1).normal(size=(40, 10, 13, 13)).astype("f4")
+    path = tmp_path / "shard.h5"
+    with service._writing(path) as handle:
+        galaxy = handle.create_dataset("galaxy", stamps.shape, "f4", chunks=(1, 10, 13, 13))
+        for i in np.random.default_rng(2).permutation(len(stamps)):
+            galaxy[i] = stamps[i]
+        handle.attrs["identity"] = "x"
+    assert calls["n"] > 30
+    monkeypatch.undo()
+    with h5py.File(path, "r") as handle:
+        assert handle.attrs["identity"] == "x"
+        np.testing.assert_array_equal(handle["galaxy"][...], stamps)
