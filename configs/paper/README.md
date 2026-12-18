@@ -21,6 +21,7 @@ directory; the same test holds each to its one change:
 |---|---|---|
 | `unit_tests/{second,third,fourth}_worstpsf.yaml` | UT2-UT4 | the worst PSF: one Abell 3411 exposure's PSFEx model |
 | `unit_tests/fourth_gaussgal.yaml` | UT4 | Gaussian galaxies (`simulation.gal_model: gauss`), which ngmix's Gaussian fit models exactly |
+| `unit_tests/fourth_gausspsf.yaml` | UT4 | UT1's ideal Gaussian PSF (`simulation.psf.mode: ideal`), with the PSF orbit penalty off as in UT1 |
 
 The ngmix baseline fits the PSF with `em5`, a five-Gaussian mixture, as LITB
 III does. A single Gaussian cannot represent the SuperBIT PSFEx profiles: ngmix's

@@ -14,7 +14,10 @@ RUNGS = ("first", "second", "third", "fourth")
 #: thing changed, in its own run directory.
 VARIANTS = {**{f"{rung}_worstpsf": (rung, {"simulation.psf.psfex_file"})
                for rung in ("second", "third", "fourth")},
-            "fourth_gaussgal": ("fourth", {"simulation.gal_model"})}
+            "fourth_gaussgal": ("fourth", {"simulation.gal_model"}),
+            # UT1's circular PSF makes the orbit term vacuous, as in UT1
+            "fourth_gausspsf": ("fourth", {"simulation.psf.mode",
+                                           "training.response.orbit_weight"})}
 
 
 def _load(rung):
