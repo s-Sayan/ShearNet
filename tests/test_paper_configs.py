@@ -35,7 +35,7 @@ def test_a_variant_changes_only_what_it_says(variant):
     rung, changed = VARIANTS[variant]
     flat, reference = _flat(variant), _flat(rung)
     assert {k for k in reference if flat[k] != reference[k]
-            and not k.startswith("run_options.")} == changed
+            and not k.startswith(("run_options.", "evaluation.benchmark."))} == changed
     assert _load(variant).get("run_options.run_name") == f"d4_unit_{variant}"
     assert _load(variant).get("run_options.outdir") == str(REPO / "runs" / "unit_tests"
                                                          / variant)
@@ -63,11 +63,18 @@ def test_the_ladder_varies_only_the_simulation():
     reference = _flat("fourth")
     for rung in RUNGS:
         flat = _flat(rung)
-        differs = {k for k in reference if flat[k] != reference[k]
-                   and not k.startswith(("simulation.", "run_options."))}
+        differs = {k for k in reference if flat[k] != reference[k] and not k.startswith(
+            ("simulation.", "run_options.", "evaluation.benchmark."))}
         expected = {"training.response.orbit_weight"} if rung == "first" else set()
         assert differs == expected, rung
     assert _flat("first")["training.response.orbit_weight"] == 0.0
+
+
+def test_only_the_fiducial_run_times_the_network():
+    """The timing benchmark measures nothing, but it puts the run's ShearNet stage
+    on an A100, so it is on in the one run the timing table reads."""
+    for name in RUNGS + tuple(VARIANTS):
+        assert bool(_flat(name)["evaluation.benchmark.stamps"]) == (name == "fourth"), name
 
 
 def test_the_rungs_agree_with_the_paper_table():

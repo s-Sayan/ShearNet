@@ -202,9 +202,11 @@ Defaults are starting points: training uses one GPU, eight CPUs and 128G.
 `render` uses any GPU, 4 CPUs and 32G per shard. `prepare` uses 64 CPUs and 64G
 per shard (one metacal and ngmix worker per core, ~0.5 GB each; ~0.13
 CPU-hours per 1000 observations, so UT4's 20 default shards are ~25 min each).
-`shearnet` uses one A100 (as on NERSC Perlmutter, for the timing
-comparison), 4 CPUs and 32G: it only reads stamps, a block ahead in a second
-thread, and runs the network, so the GPU is busy throughout. Every ShearNet task
+`shearnet` uses any GPU, 4 CPUs and 32G: it only reads stamps, a block ahead
+in a second thread, and runs the network, so the GPU is busy throughout. A run
+that times the network (`evaluation.benchmark.stamps`, set only in the fiducial
+UT4 config) asks for one A100 instead, as on NERSC Perlmutter, for the timing
+comparison. Every ShearNet task
 compiles the same network; the generation's `.jax-cache/` lets later tasks load
 it instead. To time a finished run on other hardware without retraining or
 re-preparing, run its GPU stage again: `shearnet-pipeline resume CONFIG --rerun

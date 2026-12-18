@@ -347,9 +347,11 @@ FIELDS: Dict[str, Field] = {
     "evaluation.metacal.shearnet": Field(
         "bool", True, "Also run ShearNet on the nine metacal images ngmix fits."),
     "evaluation.benchmark.stamps": Field(
-        "int", 32768, "In the first shard's ShearNet task, this many of its stamp pairs "
+        "int", 0, "In the first shard's ShearNet task, this many of its stamp pairs "
         "are kept on the GPU and the network is timed on them alone: compiled and warmed up "
-        "first, every pass waited for, no copying between host and device. 0 skips it.",
+        "first, every pass waited for, no copying between host and device. 0 skips it. "
+        "A run that times the network (32768 in the paper's) has shearnet-pipeline run "
+        "its ShearNet stage on an A100; every other run takes any GPU.",
         check=_non_negative),
     "evaluation.benchmark.batch_sizes": Field(
         "list[int]", [256, 1024, 4096, 16384], "Batch sizes the benchmark times; the "

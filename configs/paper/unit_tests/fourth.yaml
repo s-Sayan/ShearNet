@@ -103,6 +103,9 @@ evaluation:
     psf: dilate
     step: 0.01
     shearnet: true
+  # the timing comparison: this run's ShearNet stage runs on an A100
+  benchmark:
+    stamps: 32768
   ngmix:
     gal_model: gauss
     # LITB III's PSF model: a five-Gaussian EM mixture. With one Gaussian the

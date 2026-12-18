@@ -59,17 +59,21 @@ DEPENDENCIES = {"train": {}, "render": {}, "prepare": {"render": "aftercorr"},
 #: ngmix worker per core, ~0.5 GB each (a worker imports ShearNet, so JAX and
 #: Flax come with it); it costs ~0.13 CPU-hours per 1000 observations (UT4: 4M
 #: observations, ~500 CPU-hours), so 20 shards on 64 cores are ~25 min each.
-#: ``shearnet`` only reads stamps and runs the network: one A100 (as on NERSC
-#: Perlmutter, for the timing comparison) and a few cores to read the next block
-#: while the GPU works. The merge reads one shard at a time into a memory-mapped
+#: ``shearnet`` only reads stamps and runs the network: any GPU and a few cores
+#: to read the next block while the GPU works -- one A100 (``TIMING_GPU``, as on
+#: NERSC Perlmutter) only in a run that times the network
+#: (``evaluation.benchmark.stamps``). The merge reads one shard at a time into a memory-mapped
 #: catalog.
 DEFAULT_RESOURCES = {
     "train": {"cpus": 8, "memory": "128G", "gres": "gpu:1"},
     "render": {"cpus": 4, "memory": "32G", "gres": "gpu:1", "time": "04:00:00"},
     "prepare": {"cpus": 64, "memory": "64G", "time": "12:00:00"},
-    "shearnet": {"cpus": 4, "memory": "32G", "gres": "gpu:A100:1", "time": "04:00:00"},
+    "shearnet": {"cpus": 4, "memory": "32G", "gres": "gpu:1", "time": "04:00:00"},
     "merge": {"cpus": 1, "memory": "32G", "time": "02:00:00"},
 }
+#: The ShearNet stage's GPU in a run that times the network, for the comparison
+#: with NERSC Perlmutter.
+TIMING_GPU = "gpu:A100:1"
 #: Resource settings a stage accepts; ``throttle`` caps an array's running tasks.
 SETTINGS = {"cpus", "memory", "gres", "time", "partition", "throttle"}
 
@@ -198,6 +202,8 @@ def submit(config_path, base=None, resources_file=None, overwrite=False, time_li
             adopt_training(config, Path(training).resolve(), root / "training")
         config.save(root / "config.yaml")
         resources = {name: dict(values) for name, values in DEFAULT_RESOURCES.items()}
+        if config.get("evaluation.benchmark.stamps"):
+            resources["shearnet"]["gres"] = TIMING_GPU
         if resources_file:
             custom = json.loads(Path(resources_file).read_text())
             if set(custom) - set(STAGES):

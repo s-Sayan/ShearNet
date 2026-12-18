@@ -79,8 +79,8 @@ def test_split_graph_and_cpu_resource_isolation(experiment):
     for name in ("prepare", "merge"):
         assert "--gres=none" in calls[name]
     assert "--gres=gpu:1" in calls["train"] and "--gres=gpu:1" in calls["render"]
-    # the GPU stage only reads stamps and runs the network, on one A100
-    assert "--gres=gpu:A100:1" in calls["shearnet"]
+    # the GPU stage only reads stamps and runs the network, on any GPU
+    assert "--gres=gpu:1" in calls["shearnet"]
     assert "--cpus-per-task=4" in calls["shearnet"] and "--mem=32G" in calls["shearnet"]
     assert "--cpus-per-task=64" in calls["prepare"] and "--mem=64G" in calls["prepare"]
     assert "--time=12:00:00" in calls["prepare"] and "--partition=short" in calls["prepare"]
@@ -89,6 +89,17 @@ def test_split_graph_and_cpu_resource_isolation(experiment):
     script = Path(__file__).parents[1] / "scripts/shearnet.sbatch"
     assert "#SBATCH --gres=gpu" not in script.read_text()
 
+
+def test_only_a_run_that_times_the_network_asks_for_an_a100(experiment):
+    slurm, config, base = experiment
+    config.write_text("run_options: {run_name: tiny}\nsimulation: {backend: jax-galsim}\n"
+                      "evaluation: {benchmark: {stamps: 64}}\n")
+    root = pipeline.submit(config, base)
+    calls = {args[-1]: args for args in slurm.submissions}
+    assert f"--gres={pipeline.TIMING_GPU}" in calls["shearnet"]
+    assert "--gres=gpu:1" in calls["render"] and "--gres=gpu:1" in calls["train"]
+    manifest = json.loads((root / "pipeline.json").read_text())
+    assert manifest["resources"]["shearnet"]["gres"] == pipeline.TIMING_GPU
 
 def test_partial_submission_is_adopted_without_duplicate_jobs(experiment):
     slurm, config, base = experiment
