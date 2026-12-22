@@ -43,6 +43,7 @@ from pathlib import Path
 from ..artifacts.recovery import Interrupted, exclusive
 from ..artifacts.runs import RunDir, write_json
 from ..config import Config
+from ..config.schema import trained_model_mismatches
 from ..evaluation.identity import file_digest
 
 STAGES = ("train", "render", "prepare", "shearnet", "merge")
@@ -160,13 +161,14 @@ def completed(root, stage):
 
 
 def adopt_training(config, source, target):
-    """Copy a completed training of this configuration into ``target``."""
+    """Copy a completed training of this configuration into ``target`` (its
+    simulation may differ where ``evaluation.allow_simulation_mismatch`` says)."""
     run = RunDir(source)
     run.require_completed()
-    trained = Config.from_file(run.config_resolved)
-    for section in ("model", "training", "simulation"):
-        if trained.get(section) != config.get(section):
-            raise ValueError(f"{source}: its {section} differs from this configuration")
+    differs = trained_model_mismatches(Config.from_file(run.config_resolved), config)
+    if differs:
+        raise ValueError(f"{source}: {', '.join(differs)} differ from this configuration "
+                         "(see evaluation.allow_simulation_mismatch)")
     shutil.copytree(run.root, target)
 
 

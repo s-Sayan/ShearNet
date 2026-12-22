@@ -18,10 +18,18 @@ VARIANTS = {**{f"{rung}_worstpsf": (rung, {"simulation.psf.psfex_file"})
             # UT1's circular PSF makes the orbit term vacuous, as in UT1
             "fourth_gausspsf": ("fourth", {"simulation.psf.mode",
                                            "training.response.orbit_weight"})}
+#: ``{cross-evaluation: (the evaluation it repeats, the run whose network
+#: measures it, the evaluation settings it adds)}``: nothing is trained.
+CROSS = {"fourth_expnet_on_gaussgal": ("fourth_gaussgal", "fourth",
+                                       {"evaluation.allow_simulation_mismatch"}),
+         "fourth_gaussnet_on_exp": ("fourth", "fourth_gaussgal",
+                                    {"evaluation.allow_simulation_mismatch"}),
+         "fourth_psfrot45": ("fourth", "fourth", {"evaluation.psf_rotation_deg"})}
 
 
 def _load(rung):
-    return Config.from_file(PAPER / "unit_tests" / f"{rung}.yaml")
+    folder = "cross_eval" if rung in CROSS else "unit_tests"
+    return Config.from_file(PAPER / folder / f"{rung}.yaml")
 
 
 def _flat(rung):
@@ -30,7 +38,44 @@ def _flat(rung):
 
 def test_the_paper_has_exactly_the_four_unit_tests_and_their_variants():
     yamls = sorted(p.relative_to(PAPER).as_posix() for p in PAPER.rglob("*.yaml"))
-    assert yamls == sorted(f"unit_tests/{r}.yaml" for r in RUNGS + tuple(VARIANTS))
+    assert yamls == sorted([f"unit_tests/{r}.yaml" for r in RUNGS + tuple(VARIANTS)]
+                           + [f"cross_eval/{c}.yaml" for c in CROSS])
+
+
+@pytest.mark.parametrize("name", CROSS)
+def test_a_cross_evaluation_repeats_an_evaluation_with_another_network(name, monkeypatch):
+    """Its images are those of the evaluation it repeats (the same observation
+    recipe, so the same galaxies, noise and ngmix fits), and the network it names
+    may measure them: the trained configuration differs only where it allows."""
+    from shearnet.config.schema import trained_model_mismatches
+    from shearnet.evaluation import identity
+    from shearnet.evaluation.identity import observation_recipe, random_identity
+
+    # the catalogs live on the cluster; the recipe only needs them to be the same
+    monkeypatch.setattr(identity, "file_digest", lambda path: str(path))
+    population, network, added = CROSS[name]
+    flat, reference = _flat(name), _flat(population)
+    assert {k for k in reference if flat[k] != reference[k] and not k.startswith(
+        ("run_options.", "evaluation.benchmark."))} == added
+    assert not flat["evaluation.benchmark.stamps"]
+    config = _load(name)
+    assert trained_model_mismatches(_load(network), config) == []
+    assert config.get("run_options.outdir") == str(REPO / "runs" / "unit_tests" / name)
+    recipe = observation_recipe(config, [])
+    assert random_identity(recipe) == random_identity(observation_recipe(_load(population), []))
+    if "evaluation.psf_rotation_deg" not in added:
+        assert recipe == observation_recipe(_load(population), [])
+
+
+def test_a_network_is_not_evaluated_on_a_population_it_does_not_allow():
+    from shearnet.config.schema import trained_model_mismatches
+
+    assert trained_model_mismatches(_load("fourth"), _load("fourth_gaussgal")) == [
+        "simulation.gal_model"]
+    # the allowance covers the galaxy profile only, not a different PSF library
+    assert trained_model_mismatches(_load("fourth_worstpsf"),
+                                    _load("fourth_expnet_on_gaussgal")) == [
+        "simulation.psf.psfex_file"]
 
 
 @pytest.mark.parametrize("variant", VARIANTS)

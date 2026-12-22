@@ -225,7 +225,7 @@ def render(config, output, index, *, chunk_size=None, stop=None):
         galaxy = handle.create_dataset("galaxy", (nrec, npix, npix), "f4")
         for start in range(first, first + m, chunk_size):
             catalog_rows = np.arange(start, min(first + m, start + chunk_size))
-            object_uids = [digest([renderer.identity, int(r)]) for r in catalog_rows]
+            object_uids = [digest([renderer.random_identity, int(r)]) for r in catalog_rows]
             for s, scene in enumerate(scenes):
                 for k, angle in enumerate(rotations):
                     stop.check()
@@ -336,7 +336,7 @@ def prepare(config, output, index, *, stop=None):
                                                       keys["observation_uid"][j].decode(),
                                                       observations[j]))
             for catalog_row, observations in pending.items():
-                object_uid = digest([renderer.identity, catalog_row])
+                object_uid = digest([renderer.random_identity, catalog_row])
                 yield catalog_row, dict(settings, object_uid=object_uid,
                                         observations=observations)
 

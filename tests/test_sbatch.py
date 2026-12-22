@@ -405,7 +405,7 @@ def test_a_completed_training_is_copied_instead_of_trained_again(experiment, tmp
     other = tmp_path / "other.yaml"
     other.write_text("run_options: {run_name: tiny}\n"
                      "simulation: {backend: jax-galsim, noise_sigma: 3.0}\n")
-    with pytest.raises(ValueError, match="simulation differs"):
+    with pytest.raises(ValueError, match="simulation.noise_sigma differ"):
         pipeline.submit(other, base / "x", training=training)
 
 

@@ -189,6 +189,24 @@ def test_psf_stamp_is_the_psf_the_galaxy_was_convolved_with():
     assert _rel(gal, psf) < 1e-6
 
 
+def test_psf_rotation_turns_the_psf_and_nothing_else():
+    """``evaluation.psf_rotation_deg``: a quarter turn of a PSFEx PSF is the
+    stamp turned on the grid; with no rotation the render is unchanged."""
+    n = 4
+    cfg = JaxRenderConfig(npix=NPIX, scale=SCALE, psf_fwhm=FWHM, exp="superbit",
+                          batch_size=n, fft_size=256)
+    try:
+        t = sample_truth(n, cfg, seed=0, add_noise=False)
+    except FileNotFoundError:
+        pytest.skip("no PSFEx files available")
+    gal, psf = render_truth(t, cfg)
+    gal0, psf0 = render_truth(t, cfg, psf_rotation_degrees=0.0)
+    assert np.array_equal(gal, gal0) and np.array_equal(psf, psf0)
+    _, turned = render_truth(t, cfg, psf_rotation_degrees=90.0)
+    assert _rel(turned, np.rot90(psf, -1, axes=(1, 2))) < 1e-5
+    assert _rel(turned, psf) > 1e-2
+
+
 @needs_f64
 def test_undersampled_psf_is_the_known_disagreement():
     """Document, and pin, why the default psf_fwhm moved from 0.25 to 0.5.

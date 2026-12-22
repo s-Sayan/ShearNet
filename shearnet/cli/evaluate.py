@@ -14,6 +14,7 @@ import logging
 from ..artifacts import RunDir
 from ..artifacts.recovery import Interrupted, StopRequest
 from ..config import Config
+from ..config.schema import trained_model_mismatches
 from ..logging_utils import configure_logging
 
 
@@ -44,11 +45,11 @@ def main(argv=None):
                 parser.error("ShearNet needs --run")
             if run is not None:
                 run.require_completed()
-                training = Config.from_file(run.config_resolved)
-                for section in ("model", "training", "simulation"):
-                    if training.get(section) != config.get(section):
-                        raise ValueError(f"{section} differs from the trained model "
-                                         "configuration")
+                differs = trained_model_mismatches(Config.from_file(run.config_resolved),
+                                                   config)
+                if differs:
+                    raise ValueError(f"{', '.join(differs)} differ from the trained model "
+                                     "configuration (see evaluation.allow_simulation_mismatch)")
         from ..evaluation import service
         if args.dry_run:
             print(service.plan(config))

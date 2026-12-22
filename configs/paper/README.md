@@ -28,6 +28,16 @@ III does. A single Gaussian cannot represent the SuperBIT PSFEx profiles: ngmix'
 measured R^PSF then stops describing its actual PSF leakage and the R^PSF
 correction overcorrects.
 
+Cross-evaluations measure an existing evaluation with another run's trained
+network; nothing is trained, and each is submitted with `--training` pointing at
+that network's run (the command is in each file's header):
+
+| file | images of | network of | adds |
+|---|---|---|---|
+| `cross_eval/fourth_expnet_on_gaussgal.yaml` | `fourth_gaussgal` | `fourth` | `evaluation.allow_simulation_mismatch: [gal_model]` |
+| `cross_eval/fourth_gaussnet_on_exp.yaml` | `fourth` | `fourth_gaussgal` | `evaluation.allow_simulation_mismatch: [gal_model]` |
+| `cross_eval/fourth_psfrot45.yaml` | `fourth`, every PSF rotated by 45 degrees | `fourth` | `evaluation.psf_rotation_deg: 45` |
+
 Each run directory is `runs/unit_tests/<name>` in the repository root (its
 `run_options.outdir`, relative to the config file, so it follows the clone).
 

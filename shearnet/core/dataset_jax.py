@@ -482,8 +482,12 @@ def sample_truth(
 # ----------------------------------------------------------------------
 # batched generation
 # ----------------------------------------------------------------------
-def render_truth(truth: Truth, cfg: JaxRenderConfig, trace_psf_shear: bool = False):
+def render_truth(truth: Truth, cfg: JaxRenderConfig, trace_psf_shear: bool = False,
+                 psf_rotation_degrees: float = 0.0):
     """Render a :class:`Truth` in pinned-FFT batches. Returns ``(gal, psf)`` numpy.
+
+    ``psf_rotation_degrees`` rotates every PSF (galaxy image and PSF stamp alike)
+    and leaves the galaxies as drawn.
 
     The final partial batch is padded up to ``batch_size`` before dispatch: a
     short batch is a different input shape and would trigger a full XLA
@@ -498,7 +502,8 @@ def render_truth(truth: Truth, cfg: JaxRenderConfig, trace_psf_shear: bool = Fal
 
     n = len(truth.params["g1"])
     bs = min(cfg.batch_size, n) or 1
-    render = make_render_fn(cfg, trace_psf_shear=trace_psf_shear)
+    render = make_render_fn(cfg, trace_psf_shear=trace_psf_shear,
+                            psf_rotation_degrees=psf_rotation_degrees)
 
     gal = np.empty((n, cfg.npix, cfg.npix))
     psf = np.empty((n, cfg.npix, cfg.npix))

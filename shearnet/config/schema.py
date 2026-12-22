@@ -338,6 +338,17 @@ FIELDS: Dict[str, Field] = {
         "intrinsic galaxy shape rotated by each of these angles. The PSF is not "
         "rotated. {0, 90} cancels the intrinsic shape; {0, 45, 90, 135} also the "
         "O(eps^2 g) term.", unit="deg"),
+    "evaluation.psf_rotation_deg": Field(
+        "float", 0.0, "Rotate every PSF by this angle before the galaxy is convolved "
+        "with it and its stamp is drawn; the galaxies, noise and PSF draws are those of "
+        "the unrotated evaluation, so the two pair object by object. 45 tells leakage "
+        "that follows the PSFs (it moves from e2 to e1) from leakage that follows the "
+        "pixel grid (it stays).", unit="deg"),
+    "evaluation.allow_simulation_mismatch": Field(
+        "list[str]", None, "Simulation settings (keys under simulation, e.g. gal_model) in "
+        "which the trained model may differ from this evaluation: a network measured on "
+        "galaxies it was not trained on. Every other model, training and simulation "
+        "setting must still match the training run. null allows none.", nullable=True),
     "evaluation.metacal.psf": Field(
         "str", "dilate", "Metacal reconvolution PSF. Only dilate has the *_psf "
         "products.", choices=("dilate",)),
@@ -391,6 +402,20 @@ def flatten(tree: Mapping, prefix: str = "") -> Dict[str, Any]:
         else:
             out[dotted] = value
     return out
+
+
+def trained_model_mismatches(trained, config) -> list:
+    """Settings in which a trained model's configuration differs from ``config``'s
+    model, training and simulation blocks, apart from the simulation settings
+    ``config`` lists in ``evaluation.allow_simulation_mismatch``. Empty when the
+    model may be evaluated with ``config``."""
+    allowed = [f"simulation.{k}"
+               for k in config.get("evaluation.allow_simulation_mismatch") or []]
+    sections = ("model", "training", "simulation")
+    a = flatten({s: trained.get(s) for s in sections})
+    b = flatten({s: config.get(s) for s in sections})
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k)
+                  and not any(k == x or k.startswith(x + ".") for x in allowed))
 
 
 def unflatten(flat: Mapping[str, Any]) -> Dict[str, Any]:
@@ -667,6 +692,11 @@ def validate(flat: Mapping[str, Any]) -> None:
     rotations = flat["evaluation.rotations_deg"]
     if len(set(rotations)) != len(rotations):
         problems.append(f"evaluation.rotations_deg repeats an angle: {rotations}")
+    for key in flat["evaluation.allow_simulation_mismatch"] or []:
+        if not any(k == f"simulation.{key}" or k.startswith(f"simulation.{key}.")
+                   for k in FIELDS):
+            problems.append(f"evaluation.allow_simulation_mismatch: {key!r} is not a "
+                            "simulation setting")
 
     if problems:
         raise ConfigError("invalid configuration:\n" +

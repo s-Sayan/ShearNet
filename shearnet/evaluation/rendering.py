@@ -64,9 +64,11 @@ class EvaluationRenderer:
             self.psf_files = []
         self._psf_index = {path: i for i, path in enumerate(self.psf_files)}
         self._catalog_extra = self._read_catalog_extras()
-        from .identity import observation_recipe, digest
+        from .identity import observation_recipe, digest, random_identity
         self.recipe = observation_recipe(config, self.psf_files)
         self.identity = digest(self.recipe)
+        self.random_identity = random_identity(self.recipe)
+        self.psf_rotation_deg = float(config.get("evaluation.psf_rotation_deg"))
 
     # ------------------------------------------------------------------
     def _read_catalog_extras(self) -> Dict[str, np.ndarray]:
@@ -130,7 +132,7 @@ class EvaluationRenderer:
             flux_type=config.get("simulation.flux_type"),
             cosmos_cat_fname=self.catalog,
             add_noise=True,
-            indices=indices, random_namespace=self.identity,
+            indices=indices, random_namespace=self.random_identity,
         )
         p = truth.params
         if rotation_deg:
@@ -150,7 +152,8 @@ class EvaluationRenderer:
         # on JAX's default device: the GPU in the pipeline's render stage
         # (JAX_PLATFORMS=cpu); both estimators measure these same stamps
         gal, psf = render_truth(truth, self.cfg,
-                                trace_psf_shear=config.get("simulation.apply_psf_shear"))
+                                trace_psf_shear=config.get("simulation.apply_psf_shear"),
+                                psf_rotation_degrees=self.psf_rotation_deg)
         gal = gal + truth.noise
         labels = _build_labels(truth, psf, self.output_keys, self.cfg.scale)
 

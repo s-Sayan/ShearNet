@@ -54,7 +54,7 @@ def observation_recipe(config, psf_files):
     simulation["psf"] = dict(simulation["psf"])
     simulation["psf"].pop("psfex_file", None)
     catalog = config.get("simulation.catalogs.eval_file")
-    return {
+    recipe = {
         "protocol": PROTOCOL, "simulation": simulation,
         "catalog": file_digest(catalog) if catalog else "synthetic",
         "psfs": [file_digest(p) for p in psf_files],
@@ -65,6 +65,17 @@ def observation_recipe(config, psf_files):
         "metacal": {k: config.get(f"evaluation.metacal.{k}") for k in ("step", "psf")},
         "outputs": config.get("model.output_keys"),
     }
+    # only when set, so every unrotated evaluation keeps its identity
+    if config.get("evaluation.psf_rotation_deg"):
+        recipe["psf_rotation_deg"] = float(config.get("evaluation.psf_rotation_deg"))
+    return recipe
+
+
+def random_identity(recipe):
+    """The namespace of an evaluation's random draws (galaxies, noise, offsets,
+    PSF positions, metacal noise): its identity without the PSF rotation, so a
+    rotated evaluation pairs object by object with the unrotated one."""
+    return digest({k: v for k, v in recipe.items() if k != "psf_rotation_deg"})
 
 
 #: Number of fixed random +-1 patterns an image is projected on.
