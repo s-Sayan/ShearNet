@@ -5,6 +5,8 @@ from typing import Dict
 
 import numpy as np
 
+from work.codes.ShearNet.tests.test_journal import row
+
 from ..logging_utils import get_logger
 from ..methods.ngmix import build_boot, TGUESS_GAUSSMOM_FWHM
 import ngmix
@@ -33,8 +35,19 @@ FIT_FIELDS = {
 
 #: Flag for "ngmix returned no result of this type at all".
 FLAG_MISSING = 1 << 30
+# hlr -> sigma conversion factor for a 2D Gaussian: sigma = hlr / sqrt(2 ln 2)
+_HLR_TO_SIGMA = 1.0 / np.sqrt(2.0 * np.log(2.0))
 
+def _T_from_hlr(hlr,  hlr_err=0.0):
+    """Compute (T, T_err) from the half-light radius in pars[4], assuming a
+    Gaussian profile: sigma = hlr / sqrt(2 ln2), T = 2 sigma^2."""
 
+    sigma = hlr * _HLR_TO_SIGMA
+    sigma_err = hlr_err * _HLR_TO_SIGMA
+
+    T = 2.0 * sigma**2
+    T_err = 4.0 * sigma * sigma_err  # dT/dsigma = 4 sigma
+    return T, T_err
 # ----------------------------------------------------------------------
 # what the stamps themselves say
 # ----------------------------------------------------------------------
@@ -139,12 +152,28 @@ def fit_galaxy_from_boot(rng, psf_model, gal_model, obs):
     Errors propagate: the caller decides what a failed measurement records.
     """
     
-    boot = build_boot(rng, psf_model=psf_model, gal_model=gal_model, ntry=20, Tguess=ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(obs)["T"], flux_guess=ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(obs)["flux"], prior=None)
+    gm = ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(obs)
+
+    boot = build_boot(
+        rng,
+        psf_model=psf_model,
+        gal_model=gal_model,
+        ntry=20,
+        Tguess=gm["T"],
+        flux_guess=gm["flux"],
+        prior=None,
+    )
 
     row = empty_fit()
     res = boot.go(obs=obs)
     row["flags"] = int(res.get("flags", FLAG_MISSING))
-    if row["flags"] == 0:
-        for name in ("g", "g_cov", "T", "flux", "s2n"):
-            row[name] = np.asarray(res[name], dtype=float)
+    if row["flags"] != 0:
+        return row
+
+    for name in ("g", "g_cov", "flux"):
+        row[name] = np.asarray(res[name], dtype=float)
+
+    row["T"] = float(res["T"] if "T" in res else _T_from_hlr(res["pars"][4])[0])
+    row["s2n"] = float(res["s2n"] if "s2n" in res else res["s2n_r"])
+    
     return row
