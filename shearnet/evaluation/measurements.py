@@ -6,6 +6,8 @@ from typing import Dict
 import numpy as np
 
 from ..logging_utils import get_logger
+from ..methods.ngmix import build_boot, TGUESS_GAUSSMOM_FWHM
+import ngmix
 
 logger = get_logger(__name__)
 
@@ -119,6 +121,28 @@ def fit_galaxy(runner, obs, psf_result, Tpsf):
     row = empty_fit()
     row["Tpsf"] = Tpsf
     res = runner.go(obs=obs)
+    row["flags"] = int(res.get("flags", FLAG_MISSING))
+    if row["flags"] == 0:
+        for name in ("g", "g_cov", "T", "flux", "s2n"):
+            row[name] = np.asarray(res[name], dtype=float)
+    return row
+
+def fit_galaxy_from_boot(rng, psf_model, gal_model, obs):
+    """Fit ``obs`` with its PSF already fitted (``psf_result``, flags 0).
+
+    The PSF result is attached to ``obs.psf`` the way ngmix's ``PSFRunner``
+    would have, so the galaxy fit is the one a refit of that PSF would give.
+    ``Tpsf`` is the adaptive-moment trace of a PSF stamp, the ``Tpsf``
+    superbit-lensing's ``ngmix_fit.py`` records (see :func:`workers._measure`). Not the PSF model's own T: an
+    em5 mixture's ``get_T`` is its unweighted second moment, which its broad,
+    faint components put at ~8x the PSF's size on the SuperBIT PSFs.
+    Errors propagate: the caller decides what a failed measurement records.
+    """
+    
+    boot = build_boot(rng, psf_model=psf_model, gal_model=gal_model, ntry=20, Tguess=ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(obs)["T"], flux_guess=ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(obs)["flux"], prior=None)
+
+    row = empty_fit()
+    res = boot.go(obs=obs)
     row["flags"] = int(res.get("flags", FLAG_MISSING))
     if row["flags"] == 0:
         for name in ("g", "g_cov", "T", "flux", "s2n"):

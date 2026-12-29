@@ -22,7 +22,7 @@ import numpy as np
 from ..io.catalog_schema import METACAL_TYPES
 from ..parallel import cpu_only_children
 from .identity import fingerprint, rng
-from .measurements import FIT_FIELDS, empty_fit, fit_galaxy, measure_psf
+from .measurements import FIT_FIELDS, empty_fit, fit_galaxy, measure_psf, fit_galaxy_from_boot
 
 
 def _psf_key(psf_obs):
@@ -103,6 +103,7 @@ def _measure(variant, target, obs, uid, psfs):
             # every product is guessed from the original stamp's size, as SuperBIT does
             set_tguess(runner, obs)
             row = fit_galaxy(runner, target, psf_result, Tpsf)
+            # row = fit_galaxy_from_boot(rng(uid, "boot:" + variant), psf_model=psfs.psf_model, gal_model=psfs.gal_model, obs=target)
         except Exception as exc:
             row, error = empty_fit(), _failure(exc)
     row["cpu_seconds"] = time.process_time() - start
