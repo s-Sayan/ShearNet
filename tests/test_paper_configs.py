@@ -24,7 +24,9 @@ CROSS = {"fourth_expnet_on_gaussgal": ("fourth_gaussgal", "fourth",
                                        {"evaluation.allow_simulation_mismatch"}),
          "fourth_gaussnet_on_exp": ("fourth", "fourth_gaussgal",
                                     {"evaluation.allow_simulation_mismatch"}),
-         "fourth_psfrot45": ("fourth", "fourth", {"evaluation.psf_rotation_deg"})}
+         "fourth_psfrot45": ("fourth", "fourth", {"evaluation.psf_rotation_deg"}),
+         "fourth_worstpsf_galsim": ("fourth_worstpsf", "fourth_worstpsf",
+                                    {"evaluation.ngmix.psf_model"})}
 
 
 def _load(rung):
@@ -142,5 +144,5 @@ def test_a_misspelt_ngmix_psf_model_fails_at_load():
 
     with pytest.raises(ConfigError, match="psf_model"):
         Config.from_dict({"schema_version": 1, "evaluation": {"ngmix": {"psf_model": "emm5"}}})
-    for good in ("gauss", "em3", "em5", "coellip2"):
+    for good in ("gauss", "em3", "em5", "coellip2", "galsim"):
         Config.from_dict({"schema_version": 1, "evaluation": {"ngmix": {"psf_model": good}}})

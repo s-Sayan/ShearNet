@@ -5,11 +5,7 @@ from typing import Dict
 
 import numpy as np
 
-from work.codes.ShearNet.tests.test_journal import row
-
 from ..logging_utils import get_logger
-from ..methods.ngmix import build_boot, TGUESS_GAUSSMOM_FWHM
-import ngmix
 
 logger = get_logger(__name__)
 
@@ -18,6 +14,7 @@ __all__ = [
     "FLAG_MISSING",
     "empty_fit",
     "fit_galaxy",
+    "fit_galaxy_from_boot",
     "measure_psf",
     "stamp_observables",
 ]
@@ -38,16 +35,39 @@ FLAG_MISSING = 1 << 30
 # hlr -> sigma conversion factor for a 2D Gaussian: sigma = hlr / sqrt(2 ln 2)
 _HLR_TO_SIGMA = 1.0 / np.sqrt(2.0 * np.log(2.0))
 
-def _T_from_hlr(hlr,  hlr_err=0.0):
-    """Compute (T, T_err) from the half-light radius in pars[4], assuming a
-    Gaussian profile: sigma = hlr / sqrt(2 ln2), T = 2 sigma^2."""
 
+def _T_from_hlr(hlr, g=0.0, hlr_err=0.0):
+    """Compute (T, T_err) from the half-light radius in pars[4], assuming a
+    Gaussian profile: sigma = hlr / sqrt(2 ln2), T = 2 sigma^2 when round.
+    GalsimFitter shears the round profile keeping its area, which multiplies
+    T by (1 + g^2) / (1 - g^2) for a shear of size g (pars[2:4])."""
     sigma = hlr * _HLR_TO_SIGMA
     sigma_err = hlr_err * _HLR_TO_SIGMA
-
-    T = 2.0 * sigma**2
-    T_err = 4.0 * sigma * sigma_err  # dT/dsigma = 4 sigma
+    stretch = (1.0 + g**2) / (1.0 - g**2)
+    T = 2.0 * sigma**2 * stretch
+    T_err = 4.0 * sigma * sigma_err * stretch  # dT/dsigma = 4 sigma
     return T, T_err
+
+
+def _galsim_s2n(fit, obs):
+    """ngmix's weighted S/N, sum(I m w) / sqrt(sum(m^2 w)), for a GalsimFitter fit.
+
+    ``m`` is the best-fit model convolved with the PSF image (lanczos15, as
+    GalsimFitter uses) and drawn on the stamp, the same quantity ngmix's own
+    fits report as ``s2n`` (``gmix_nb.get_loglike``). GalsimFitter's centre is
+    relative to the stamp centre, so the model is drawn there.
+    """
+    import galsim
+
+    psf = galsim.InterpolatedImage(galsim.Image(obs.psf.image, wcs=obs.psf.jacobian.get_galsim_wcs()),
+                                   x_interpolant="lanczos15")
+    nrow, ncol = obs.image.shape
+    model = galsim.Convolve(fit.make_model(fit["pars"]), psf).drawImage(
+        nx=ncol, ny=nrow, wcs=obs.jacobian.get_galsim_wcs(), method="no_pixel").array
+    denom = np.sum(model * model * obs.weight)
+    return float(np.sum(obs.image * model * obs.weight) / np.sqrt(denom)) if denom > 0 else 0.0
+
+
 # ----------------------------------------------------------------------
 # what the stamps themselves say
 # ----------------------------------------------------------------------
@@ -140,31 +160,39 @@ def fit_galaxy(runner, obs, psf_result, Tpsf):
             row[name] = np.asarray(res[name], dtype=float)
     return row
 
-def fit_galaxy_from_boot(rng, psf_model, gal_model, obs):
-    """Fit ``obs`` with its PSF already fitted (``psf_result``, flags 0).
 
-    The PSF result is attached to ``obs.psf`` the way ngmix's ``PSFRunner``
-    would have, so the galaxy fit is the one a refit of that PSF would give.
-    ``Tpsf`` is the adaptive-moment trace of a PSF stamp, the ``Tpsf``
-    superbit-lensing's ``ngmix_fit.py`` records (see :func:`workers._measure`). Not the PSF model's own T: an
-    em5 mixture's ``get_T`` is its unweighted second moment, which its broad,
-    faint components put at ~8x the PSF's size on the SuperBIT PSFs.
+def fit_galaxy_from_boot(rng, psf_model, gal_model, obs, guess_obs, Tpsf):
+    """Fit ``obs`` with an ngmix Bootstrapper (:func:`build_boot`).
+
+    The T and flux guesses come from ``GaussMom(1.2)`` on ``guess_obs``, the
+    original stamp, as in :func:`fit_galaxy`; for galsim the T guess is turned
+    into an r50 guess. ``Tpsf`` is recorded as in :func:`fit_galaxy`.
+    GalsimFitter gives r50 but no T or s2n: T is :func:`_T_from_hlr` of r50 and
+    the fitted shear (the T the ngmix Gaussian fit reports) and s2n is
+    :func:`_galsim_s2n`.
     Errors propagate: the caller decides what a failed measurement records.
     """
-    
-    gm = ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(obs)
+    import ngmix
+
+    from ..methods.ngmix import TGUESS_GAUSSMOM_FWHM, build_boot
+
+    gm = ngmix.gaussmom.GaussMom(fwhm=TGUESS_GAUSSMOM_FWHM).go(guess_obs)
+    Tguess = gm["T"]
+    if psf_model == "galsim":
+        Tguess = np.sqrt(Tguess / 2.0) / _HLR_TO_SIGMA
 
     boot = build_boot(
         rng,
         psf_model=psf_model,
         gal_model=gal_model,
         ntry=20,
-        Tguess=gm["T"],
+        Tguess=Tguess,
         flux_guess=gm["flux"],
         prior=None,
     )
 
     row = empty_fit()
+    row["Tpsf"] = Tpsf
     res = boot.go(obs=obs)
     row["flags"] = int(res.get("flags", FLAG_MISSING))
     if row["flags"] != 0:
@@ -173,7 +201,7 @@ def fit_galaxy_from_boot(rng, psf_model, gal_model, obs):
     for name in ("g", "g_cov", "flux"):
         row[name] = np.asarray(res[name], dtype=float)
 
-    row["T"] = float(res["T"] if "T" in res else _T_from_hlr(res["pars"][4])[0])
-    row["s2n"] = float(res["s2n"] if "s2n" in res else res["s2n_r"])
-    
+    row["T"] = float(res["T"] if "T" in res
+                     else _T_from_hlr(res["pars"][4], np.hypot(*res["pars"][2:4]))[0])
+    row["s2n"] = float(res["s2n"] if "s2n" in res else _galsim_s2n(res, obs))
     return row

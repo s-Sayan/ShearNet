@@ -89,11 +89,21 @@ def _measure(variant, target, obs, uid, psfs):
     """
     from ..methods.ngmix import build_runners, set_tguess
 
-    psf_result, psf_seconds, ran_now, error = psfs.fit(target.psf)
     # once per distinct PSF stamp, like the fit; outside the timed fit. As
     # superbit-lensing's ngmix_fit.py records it: noshear's is the original PSF,
     # every other product's is the PSF it was fitted with
     Tpsf = psfs.measure(obs.psf if variant == "noshear" else target.psf)["psf_T_admom"]
+    if psfs.psf_model == "galsim":
+        # GalsimFitter uses the PSF image, there is no PSF fit
+        start = time.process_time()
+        try:
+            row, error = fit_galaxy_from_boot(rng(uid, "fit:" + variant), psfs.psf_model,
+                                              psfs.gal_model, target, obs, Tpsf), None
+        except Exception as exc:
+            row, error = empty_fit(), _failure(exc)
+        row["cpu_seconds"] = time.process_time() - start
+        return row, 0.0, False, error
+    psf_result, psf_seconds, ran_now, error = psfs.fit(target.psf)
     start = time.process_time()
     row = empty_fit()
     if error is None and psf_result["flags"] == 0:
@@ -103,7 +113,6 @@ def _measure(variant, target, obs, uid, psfs):
             # every product is guessed from the original stamp's size, as SuperBIT does
             set_tguess(runner, obs)
             row = fit_galaxy(runner, target, psf_result, Tpsf)
-            # row = fit_galaxy_from_boot(rng(uid, "boot:" + variant), psf_model=psfs.psf_model, gal_model=psfs.gal_model, obs=target)
         except Exception as exc:
             row, error = empty_fit(), _failure(exc)
     row["cpu_seconds"] = time.process_time() - start

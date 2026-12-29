@@ -64,9 +64,9 @@ def _non_negative(value):
 
 
 def _ngmix_psf_model(value):
-    if value == "gauss" or re.fullmatch(r"(em|coellip)[1-9]\d*", value):
+    if value in ("gauss", "galsim") or re.fullmatch(r"(em|coellip)[1-9]\d*", value):
         return None
-    return "must be gauss, emN (EM mixture of N Gaussians) or coellipN"
+    return "must be gauss, emN (EM mixture of N Gaussians), coellipN or galsim"
 
 
 def _fraction(value):
@@ -371,7 +371,8 @@ FIELDS: Dict[str, Field] = {
     "evaluation.ngmix.gal_model": Field("str", "gauss", "ngmix galaxy model."),
     "evaluation.ngmix.psf_model": Field(
         "str", "gauss", "ngmix PSF model: gauss (one Gaussian), emN (EM mixture of N "
-        "Gaussians) or coellipN. LITB III fits em5; with one Gaussian the SuperBIT PSFEx "
+        "Gaussians), coellipN, or galsim (no PSF model: ngmix's GalsimFitter convolves "
+        "with the PSF image). LITB III fits em5; with one Gaussian the SuperBIT PSFEx "
         "profiles are not represented and the R^PSF correction overcorrects.",
         check=_ngmix_psf_model),
 }

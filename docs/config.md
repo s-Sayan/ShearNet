@@ -141,6 +141,6 @@ paper campaign. Obsolete configuration layouts are rejected.
 | `benchmark.stamps` | int | `0` | In the first shard's ShearNet task, this many of its stamp pairs are kept on the GPU and the network is timed on them alone: compiled and warmed up first, every pass waited for, no copying between host and device. 0 skips it. A run that times the network (32768 in the paper's) has shearnet-pipeline run its ShearNet stage on an A100; every other run takes any GPU. |
 | `benchmark.batch_sizes` | list[int] | `[256, 1024, 4096, 16384]` | Batch sizes the benchmark times; the fastest per stamp is reported. A size the device cannot hold is skipped. |
 | `ngmix.gal_model` | str | `gauss` | ngmix galaxy model. |
-| `ngmix.psf_model` | str | `gauss` | ngmix PSF model: gauss (one Gaussian), emN (EM mixture of N Gaussians) or coellipN. LITB III fits em5; with one Gaussian the SuperBIT PSFEx profiles are not represented and the R^PSF correction overcorrects. |
+| `ngmix.psf_model` | str | `gauss` | ngmix PSF model: gauss (one Gaussian), emN (EM mixture of N Gaussians), coellipN, or galsim (no PSF model: ngmix's GalsimFitter convolves with the PSF image). LITB III fits em5; with one Gaussian the SuperBIT PSFEx profiles are not represented and the R^PSF correction overcorrects. |
 
 <!-- generated:end -->

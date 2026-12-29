@@ -252,51 +252,24 @@ def build_runners(rng, psf_model="gauss", gal_model="gauss", ntry=20, Tguess=Non
     runner = ngmix.runners.Runner(fitter=fitter, guesser=guesser, ntry=ntry)
     return runner, psf_runner
 
-def build_boot(rng, psf_model="gauss", gal_model="gauss", ntry=20, Tguess=None, flux_guess=None, prior=None):
-    """Construct the ngmix PSF/galaxy runners used by every fit in this module.
+def build_boot(rng, psf_model="gauss", gal_model="gauss", ntry=20, Tguess=None, flux_guess=None,
+               prior=None):
+    """An ngmix Bootstrapper: PSF fit (none for galsim) then galaxy fit.
 
-    ``Tguess`` is only a placeholder: every fit sets it per object with
-    :func:`set_tguess` first.
+    For ``psf_model="galsim"`` the galaxy is fit with ``GalsimFitter``, which
+    convolves with the PSF image itself, and its size parameter is r50, so
+    ``Tguess`` is then an r50 guess. ``flux_guess`` is only used for galsim.
     """
-    lm_pars = {"maxfev": 2000, "xtol": 5.0e-5, "ftol": 5.0e-5}
-    psf_lm_pars = {"maxfev": 4000, "xtol": 5.0e-5, "ftol": 5.0e-5}
+    if psf_model != "galsim":
+        runner, psf_runner = build_runners(rng, psf_model=psf_model, gal_model=gal_model,
+                                           ntry=ntry, Tguess=Tguess, prior=prior)
+        return ngmix.bootstrap.Bootstrapper(runner=runner, psf_runner=psf_runner)
+    if gal_model != "gauss":
+        raise ValueError("psf_model galsim is only set up for gal_model gauss")
     if prior is None:
         prior = _get_priors(rng.randint(0, 2**31 - 1) if hasattr(rng, "randint") else 0)
-
-    # psf fitting
-    if 'em' in psf_model:
-        em_pars={'tol': 1.0e-6, 'maxiter': 50000}
-        psf_ngauss = get_em_ngauss(psf_model)
-        psf_fitter = ngmix.em.EMFitter(maxiter=em_pars['maxiter'], tol=em_pars['tol'])
-        psf_guesser = ngmix.guessers.GMixPSFGuesser(rng=rng, ngauss=psf_ngauss)
-    elif 'coellip' in psf_model:
-        psf_ngauss = get_coellip_ngauss(psf_model)
-        psf_fitter = ngmix.fitting.CoellipFitter(ngauss=psf_ngauss, fit_pars=psf_lm_pars)
-        psf_guesser = ngmix.guessers.CoellipPSFGuesser(rng=rng, ngauss=psf_ngauss)
-    elif psf_model == 'gauss':
-        psf_fitter = ngmix.fitting.Fitter(model='gauss', fit_pars=psf_lm_pars)
-        psf_guesser = ngmix.guessers.SimplePSFGuesser(rng=rng)
-    elif psf_model == 'galsim':
-        pass
-    else:
-        raise ValueError('psf_model must be one of emn, coellipn, gauss, or galsim')
-
-    if psf_model =='galsim':
-        guesser = ngmix.guessers.TFluxAndPriorGuesser(rng=rng, T=Tguess, flux=flux_guess, prior=prior)
-        fitter = ngmix.fitting.GalsimFitter(model=gal_model, prior=prior, fit_pars=lm_pars)
-        psf_runner = None
-
-    else:
-        guesser = ngmix.guessers.TPSFFluxAndPriorGuesser(rng=rng, T=Tguess, prior=prior)
-        fitter = ngmix.fitting.Fitter(model=gal_model, prior=prior, fit_pars=lm_pars)
-        psf_runner = ngmix.runners.PSFRunner(fitter=psf_fitter, guesser=psf_guesser, ntry=ntry)
-        
+    lm_pars = {"maxfev": 2000, "xtol": 5.0e-5, "ftol": 5.0e-5}
+    guesser = ngmix.guessers.TFluxAndPriorGuesser(rng=rng, T=Tguess, flux=flux_guess, prior=prior)
+    fitter = ngmix.fitting.GalsimFitter(model=gal_model, prior=prior, fit_pars=lm_pars)
     runner = ngmix.runners.Runner(fitter=fitter, guesser=guesser, ntry=ntry)
-
-
-    boot = ngmix.bootstrap.Bootstrapper(
-        runner=runner,
-        psf_runner=psf_runner,
-    )
-    
-    return boot
+    return ngmix.bootstrap.Bootstrapper(runner=runner, psf_runner=None)
